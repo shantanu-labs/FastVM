@@ -10,3 +10,6 @@ func SetupFirewallRules(egressIface string, tapName string, log *logrus.Logger) 
 	log.Debugf("[Mock] Skipping iptables configuration on non-Linux platform for %s", tapName)
 	return nil
 }
+
+// CleanupFirewallRules is a no-op stub for non-Linux platforms.
+func CleanupFirewallRules(log *logrus.Logger) {}

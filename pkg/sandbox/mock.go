@@ -30,6 +30,7 @@ def handle(req):
     stdin_data = req.get("stdin", "")
     state_b64 = req.get("state_b64", "")
 
+    old_env = os.environ.copy()
     for k, v in env.items():
         os.environ[k] = str(v)
 
@@ -98,6 +99,8 @@ def handle(req):
         sys.stdout = old_stdout
         sys.stderr = old_stderr
         sys.stdin = old_stdin
+        os.environ.clear()
+        os.environ.update(old_env)
 
     dur_ms = (time.perf_counter() - start) * 1000.0
     return {

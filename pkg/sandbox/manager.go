@@ -43,11 +43,18 @@ type Config struct {
 	OverlayDir   string
 	PoolSize     int
 	WarmPoolSize int
+	Jailer       JailerConfig
 }
 
 // NewManager initializes a new SandboxManager.
 func NewManager(cfg Config, logger *logrus.Logger) (*SandboxManager, error) {
 	hyp := NewHypervisor(logger)
+
+	if jailerCfg, ok := hyp.(interface {
+		ConfigureJailer(JailerConfig)
+	}); ok {
+		jailerCfg.ConfigureJailer(cfg.Jailer)
+	}
 
 	pool, err := network.NewNetlinkPool(cfg.PoolSize, logger)
 	if err != nil {
@@ -510,6 +517,7 @@ func (m *SandboxManager) Close() error {
 	}
 
 	_ = m.netPool.Close()
+	network.CleanupFirewallRules(m.logger)
 	m.overlayMgr.CleanupAll()
 	return nil
 }

@@ -15,7 +15,6 @@ spec:
         app: airboxd
     spec:
       hostNetwork: true
-      hostPID: true
       containers:
       - name: airboxd
         image: ghcr.io/shantanu-labs/airboxd:latest
@@ -27,13 +26,29 @@ spec:
           - "--rootfs=/var/lib/airbox/assets/rootfs.ext4"
           - "--overlay-dir=/var/lib/airbox/overlays"
           - "--tap-pool-size=100"
+          - "--jailer"
+          - "--jailer-uid=1000"
+          - "--jailer-gid=1000"
+          - "--jailer-chroot-base=/srv/jailer"
+          - "--rate-limit-rps=100"
+          - "--max-body-bytes=1048576"
+        env:
+        - name: AIRBOX_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: airbox-auth
+              key: api-key
+              optional: false
         ports:
         - containerPort: 8080
           name: http
         securityContext:
-          privileged: true
+          # NET_ADMIN + SYS_ADMIN + MKNOD + SYS_CHROOT are required for Netlink TAPs, iptables, and Firecracker jailer.
+          privileged: false
+          allowPrivilegeEscalation: true
           capabilities:
-            add: ["NET_ADMIN", "SYS_ADMIN"]
+            drop: ["ALL"]
+            add: ["NET_ADMIN", "SYS_ADMIN", "SYS_CHROOT", "MKNOD", "SETUID", "SETGID"]
         resources:
           requests:
             cpu: "2"
@@ -48,6 +63,10 @@ spec:
           mountPath: /dev/net/tun
         - name: airbox-data
           mountPath: /var/lib/airbox
+        - name: jailer-chroot
+          mountPath: /srv/jailer
+        - name: cgroup
+          mountPath: /sys/fs/cgroup
         livenessProbe:
           httpGet:
             path: /healthz
@@ -71,5 +90,13 @@ spec:
         hostPath:
           path: /var/lib/airbox
           type: DirectoryOrCreate
+      - name: jailer-chroot
+        hostPath:
+          path: /srv/jailer
+          type: DirectoryOrCreate
+      - name: cgroup
+        hostPath:
+          path: /sys/fs/cgroup
+          type: Directory
       tolerations:
       - operator: Exists

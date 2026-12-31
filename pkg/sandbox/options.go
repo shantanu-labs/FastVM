@@ -6,6 +6,17 @@ import (
 	"github.com/shantanuroy/airbox/pkg/network"
 )
 
+// JailerConfig configures Firecracker's jailer (chroot, UID/GID drop, cgroups v2).
+type JailerConfig struct {
+	Enabled       bool
+	BinaryPath    string // e.g. "/usr/local/bin/jailer"
+	UID           int    // unprivileged UID for jailed Firecracker VMM
+	GID           int    // unprivileged GID for jailed Firecracker VMM
+	ChrootBaseDir string // e.g. "/srv/jailer"
+	CgroupVersion string // "1" or "2"
+	ParentCgroup  string // e.g. "airbox"
+}
+
 // SandboxOpts contains the configuration required to launch a sandboxed microVM.
 type SandboxOpts struct {
 	SandboxID  string
