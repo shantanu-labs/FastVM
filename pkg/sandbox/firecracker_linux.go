@@ -280,10 +280,6 @@ func (h *FirecrackerHypervisor) bootColdInstance(ctx context.Context, opts Sandb
 		if cgroupVer == "" {
 			cgroupVer = "2"
 		}
-		parentCgroup := h.jailer.ParentCgroup
-		if parentCgroup == "" {
-			parentCgroup = "airbox"
-		}
 		uid := h.jailer.UID
 		if uid <= 0 {
 			uid = 1000
@@ -309,7 +305,6 @@ func (h *FirecrackerHypervisor) bootColdInstance(ctx context.Context, opts Sandb
 			JailerBinary:  jailerBin,
 			ChrootBaseDir: chrootBase,
 			CgroupVersion: cgroupVer,
-			ParentCgroup:  parentCgroup,
 			Daemonize:     false,
 		}
 	}
