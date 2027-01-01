@@ -1,8 +1,9 @@
 **/hidden/**
 hidden/
-/bin/
+bin/
 /assets/
 .DS_Store
+**/.DS_Store
 *.sock
 *.ext4
 *.vmstate
