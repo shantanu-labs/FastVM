@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+import importlib.util
 import io
 import json
 import os
@@ -41,12 +42,10 @@ try:
 
     OPENHANDS_AVAILABLE = True
 except ImportError:
-    try:
-        import openhands.sdk as _oh_sdk  # noqa: F401
-
-        OPENHANDS_AVAILABLE = True
-    except ImportError:
-        OPENHANDS_AVAILABLE = False
+    OPENHANDS_AVAILABLE = (
+        importlib.util.find_spec("openhands.sdk") is not None
+        or importlib.util.find_spec("openhands") is not None
+    )
 
     @dataclass
     class CmdRunAction:  # type: ignore[no-redef]
