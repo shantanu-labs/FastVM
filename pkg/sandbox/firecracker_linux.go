@@ -123,9 +123,31 @@ func (h *FirecrackerHypervisor) Prewarm(kernelPath, baseRootfs string, netPool n
 func (h *FirecrackerHypervisor) bootWarmSlot(slot int, tapDev *network.TapDevice) (*FirecrackerInstance, error) {
 	seq := atomic.AddUint64(&h.slotSeq, 1)
 	vmID := fmt.Sprintf("fc-slot-%d-%d", slot, seq)
-	overlayPath := fmt.Sprintf("/dev/shm/airbox-overlays/rootfs-%s.ext4", vmID)
+	overlayDir := "/dev/shm/airbox-overlays"
+	if h.jailer.Enabled {
+		chrootBase := h.jailer.ChrootBaseDir
+		if chrootBase == "" {
+			chrootBase = "/srv/jailer"
+		}
+		// Keep jailed rootfs overlays on the same filesystem as ChrootBaseDir
+		// so Firecracker's NaiveChrootStrategy hard-link (os.Link) never fails with EXDEV.
+		overlayDir = filepath.Join(chrootBase, "overlays")
+	}
+	overlayPath := fmt.Sprintf("%s/rootfs-%s.ext4", overlayDir, vmID)
 	if err := storage.MaterializeOverlay(h.baseRootfs, overlayPath); err != nil {
 		return nil, err
+	}
+	if h.jailer.Enabled {
+		uid := h.jailer.UID
+		if uid <= 0 {
+			uid = 1000
+		}
+		gid := h.jailer.GID
+		if gid <= 0 {
+			gid = 1000
+		}
+		_ = os.Chown(overlayPath, uid, gid)
+		_ = os.Chmod(overlayPath, 0660)
 	}
 
 	opts := SandboxOpts{
@@ -295,17 +317,24 @@ func (h *FirecrackerHypervisor) bootColdInstance(ctx context.Context, opts Sandb
 		vsockPath = filepath.Join(jailDir, "root", "vhost.sock")
 		socketPath = "firecracker.sock"
 
+		// Ensure rootfs overlay is readable/writable by the jailed UID/GID and on the same FS as chrootBase
+		if opts.RootfsPath != "" {
+			_ = os.Chown(opts.RootfsPath, uid, gid)
+			_ = os.Chmod(opts.RootfsPath, 0660)
+		}
+
 		numaNode := 0
 		jailerCfg = &firecracker.JailerConfig{
-			ID:            jailID,
-			UID:           &uid,
-			GID:           &gid,
-			NumaNode:      &numaNode,
-			ExecFile:      fcBin,
-			JailerBinary:  jailerBin,
-			ChrootBaseDir: chrootBase,
-			CgroupVersion: cgroupVer,
-			Daemonize:     false,
+			ID:             jailID,
+			UID:            &uid,
+			GID:            &gid,
+			NumaNode:       &numaNode,
+			ExecFile:       fcBin,
+			JailerBinary:   jailerBin,
+			ChrootBaseDir:  chrootBase,
+			CgroupVersion:  cgroupVer,
+			Daemonize:      false,
+			ChrootStrategy: firecracker.NewNaiveChrootStrategy(filepath.Base(opts.KernelPath)),
 		}
 	}
 
