@@ -14,21 +14,34 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// SandboxManager coordinates hypervisors, network pools, and overlay storage.
+const (
+	defaultPinnedTTL    = 15 * time.Minute
+	defaultJobTTL       = 30 * time.Minute
+	defaultReapInterval = 30 * time.Second
+)
+
+// SandboxManager coordinates hypervisors, network pools, overlay storage, and sandbox lifecycles.
 type SandboxManager struct {
-	hypervisor Hypervisor
-	netPool    network.NetworkPool
-	overlayMgr *storage.OverlayManager
-	logger     *logrus.Logger
-	kernelPath string
-	rootfsPath string
+	hypervisor        Hypervisor
+	netPool           network.NetworkPool
+	overlayMgr        *storage.OverlayManager
+	logger            *logrus.Logger
+	kernelPath        string
+	rootfsPath        string
+	defaultVcpuCount  int64
+	defaultMemSizeMib int64
+	pinnedTTL         time.Duration
+	jobTTL            time.Duration
 
 	mu              sync.RWMutex
 	sandboxes       map[string]*activeEntry
-	recentInstances map[string]Instance
-	pinnedInstances map[string]Instance
+	pinnedInstances map[string]*pinnedEntry
 	jobs            map[string]*api.JobInfo
 	jobCancels      map[string]context.CancelFunc
+
+	stopReaper chan struct{}
+	reaperDone chan struct{}
+	closeOnce  sync.Once
 }
 
 type activeEntry struct {
@@ -37,14 +50,27 @@ type activeEntry struct {
 	createdAt time.Time
 }
 
+type pinnedEntry struct {
+	instance   Instance
+	tap        *network.TapDevice
+	createdAt  time.Time
+	lastUsedAt time.Time
+	execMu     sync.Mutex
+}
+
 // Config holds SandboxManager setup arguments.
 type Config struct {
-	KernelPath   string
-	RootfsPath   string
-	OverlayDir   string
-	PoolSize     int
-	WarmPoolSize int
-	Jailer       JailerConfig
+	KernelPath        string
+	RootfsPath        string
+	OverlayDir        string
+	PoolSize          int
+	WarmPoolSize      int
+	DefaultVcpuCount  int64
+	DefaultMemSizeMib int64
+	PinnedTTL         time.Duration
+	JobTTL            time.Duration
+	ReapInterval      time.Duration
+	Jailer            JailerConfig
 }
 
 // NewManager initializes a new SandboxManager.
@@ -86,6 +112,36 @@ func NewManager(cfg Config, logger *logrus.Logger) (*SandboxManager, error) {
 		return nil, fmt.Errorf("failed to init overlay manager: %w", err)
 	}
 
+	vcpus := cfg.DefaultVcpuCount
+	if vcpus <= 0 {
+		vcpus = 1
+	}
+	memMib := cfg.DefaultMemSizeMib
+	if memMib <= 0 {
+		memMib = 256
+	}
+	pinnedTTL := cfg.PinnedTTL
+	if pinnedTTL <= 0 {
+		pinnedTTL = defaultPinnedTTL
+	}
+	jobTTL := cfg.JobTTL
+	if jobTTL <= 0 {
+		jobTTL = defaultJobTTL
+	}
+	reapInterval := cfg.ReapInterval
+	if reapInterval <= 0 {
+		reapInterval = defaultReapInterval
+		if pinnedTTL < reapInterval {
+			reapInterval = pinnedTTL / 2
+		}
+		if jobTTL < reapInterval {
+			reapInterval = jobTTL / 2
+		}
+		if reapInterval < 10*time.Millisecond {
+			reapInterval = 10 * time.Millisecond
+		}
+	}
+
 	if prewarmer, ok := hyp.(interface {
 		Prewarm(kernelPath, baseRootfs string, netPool network.NetworkPool, count int)
 	}); ok {
@@ -96,19 +152,113 @@ func NewManager(cfg Config, logger *logrus.Logger) (*SandboxManager, error) {
 		prewarmer.Prewarm(cfg.KernelPath, cfg.RootfsPath, pool, warmCount)
 	}
 
-	return &SandboxManager{
-		hypervisor:      hyp,
-		netPool:         pool,
-		overlayMgr:      overlayMgr,
-		logger:          logger,
-		kernelPath:      cfg.KernelPath,
-		rootfsPath:      cfg.RootfsPath,
-		sandboxes:       make(map[string]*activeEntry),
-		recentInstances: make(map[string]Instance),
-		pinnedInstances: make(map[string]Instance),
-		jobs:            make(map[string]*api.JobInfo),
-		jobCancels:      make(map[string]context.CancelFunc),
-	}, nil
+	mgr := &SandboxManager{
+		hypervisor:        hyp,
+		netPool:           pool,
+		overlayMgr:        overlayMgr,
+		logger:            logger,
+		kernelPath:        cfg.KernelPath,
+		rootfsPath:        cfg.RootfsPath,
+		defaultVcpuCount:  vcpus,
+		defaultMemSizeMib: memMib,
+		pinnedTTL:         pinnedTTL,
+		jobTTL:            jobTTL,
+		sandboxes:         make(map[string]*activeEntry),
+		pinnedInstances:   make(map[string]*pinnedEntry),
+		jobs:              make(map[string]*api.JobInfo),
+		jobCancels:        make(map[string]context.CancelFunc),
+		stopReaper:        make(chan struct{}),
+		reaperDone:        make(chan struct{}),
+	}
+
+	go mgr.reapLoop(reapInterval)
+	return mgr, nil
+}
+
+// reapLoop periodically evicts idle pinned sandboxes and expired completed jobs
+// to prevent unbounded memory, TAP, and rootfs leaks.
+func (m *SandboxManager) reapLoop(interval time.Duration) {
+	defer close(m.reaperDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-m.stopReaper:
+			return
+		case now := <-ticker.C:
+			m.reapExpired(now)
+		}
+	}
+}
+
+func (m *SandboxManager) reapExpired(now time.Time) {
+	var expiredSandboxes []struct {
+		id    string
+		entry *pinnedEntry
+	}
+
+	m.mu.Lock()
+	for id, entry := range m.pinnedInstances {
+		// Never reap a sandbox that is actively executing a request
+		if _, active := m.sandboxes[id]; active {
+			continue
+		}
+		if now.Sub(entry.lastUsedAt) >= m.pinnedTTL {
+			expiredSandboxes = append(expiredSandboxes, struct {
+				id    string
+				entry *pinnedEntry
+			}{id: id, entry: entry})
+			delete(m.pinnedInstances, id)
+		}
+	}
+
+	for jobID, job := range m.jobs {
+		if job.CompletedAt != nil && now.Sub(*job.CompletedAt) >= m.jobTTL {
+			delete(m.jobs, jobID)
+			delete(m.jobCancels, jobID)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, exp := range expiredSandboxes {
+		exp.entry.execMu.Lock()
+		_ = exp.entry.instance.Stop()
+		if exp.entry.tap != nil {
+			m.netPool.ReleaseTap(exp.entry.tap)
+		}
+		_ = m.overlayMgr.RemoveOverlay(exp.id)
+		exp.entry.execMu.Unlock()
+		m.logger.Infof("Reaped idle pinned sandbox %s (exceeded TTL %v)", exp.id, m.pinnedTTL)
+	}
+}
+
+func clampVcpuCount(req, def int64) int64 {
+	v := req
+	if v <= 0 {
+		v = def
+	}
+	if v < 1 {
+		v = 1
+	}
+	if v > 8 {
+		v = 8
+	}
+	return v
+}
+
+func clampMemSizeMib(req, def int64) int64 {
+	mem := req
+	if mem <= 0 {
+		mem = def
+	}
+	if mem < 128 {
+		mem = 128
+	}
+	if mem > 4096 {
+		mem = 4096
+	}
+	return mem
 }
 
 // Execute orchestrates the sub-100ms execution flow.
@@ -124,29 +274,39 @@ func (m *SandboxManager) Execute(ctx context.Context, req api.ExecuteRequest) (*
 		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
 	}
 
-	// If targeting an explicitly branched or stateful sandbox, execute on its bound instance
+	// If targeting an explicitly pinned or branched sandbox, serialize execution on its bound instance
 	if isExplicitSandbox {
 		m.mu.RLock()
-		pinnedInst, hasPinned := m.pinnedInstances[sandboxID]
-		if !hasPinned {
-			pinnedInst, hasPinned = m.recentInstances[sandboxID]
-		}
+		pinned, hasPinned := m.pinnedInstances[sandboxID]
 		m.mu.RUnlock()
 
-		if hasPinned && pinnedInst != nil {
+		if hasPinned && pinned != nil && pinned.instance != nil {
+			pinned.execMu.Lock()
+			defer pinned.execMu.Unlock()
+
+			// Refresh lastUsedAt before and after execution
+			m.mu.Lock()
+			pinned.lastUsedAt = time.Now()
+			m.mu.Unlock()
+
 			execCtx, execCancel := context.WithTimeout(ctx, timeout)
 			defer execCancel()
 			var (
 				resp *api.ExecuteResponse
 				err  error
 			)
-			if langExec, ok := pinnedInst.(interface {
+			if langExec, ok := pinned.instance.(interface {
 				ExecuteLang(ctx context.Context, language, code, stdin string, env map[string]string) (*api.ExecuteResponse, error)
 			}); ok {
 				resp, err = langExec.ExecuteLang(execCtx, req.Language, req.Code, req.Stdin, req.Env)
 			} else {
-				resp, err = pinnedInst.Execute(execCtx, req.Code, req.Stdin, req.Env)
+				resp, err = pinned.instance.Execute(execCtx, req.Code, req.Stdin, req.Env)
 			}
+
+			m.mu.Lock()
+			pinned.lastUsedAt = time.Now()
+			m.mu.Unlock()
+
 			if err != nil {
 				if execCtx.Err() == context.DeadlineExceeded {
 					return &api.ExecuteResponse{
@@ -167,15 +327,23 @@ func (m *SandboxManager) Execute(ctx context.Context, req api.ExecuteRequest) (*
 	if err != nil {
 		return nil, fmt.Errorf("network allocation failed: %w", err)
 	}
-	defer m.netPool.ReleaseTap(tap)
+	releaseTapOnExit := true
+	defer func() {
+		if releaseTapOnExit {
+			m.netPool.ReleaseTap(tap)
+		}
+	}()
 
-	// 2. Clone snapshot rootfs to temporary overlay
+	// 2. Register snapshot rootfs overlay
 	overlayPath, err := m.overlayMgr.CreateOverlay(sandboxID)
 	if err != nil {
 		return nil, fmt.Errorf("storage overlay failed: %w", err)
 	}
+	removeOverlayOnExit := true
 	defer func() {
-		_ = m.overlayMgr.RemoveOverlay(sandboxID)
+		if removeOverlayOnExit {
+			_ = m.overlayMgr.RemoveOverlay(sandboxID)
+		}
 	}()
 
 	// 3. Configure boot context
@@ -188,8 +356,8 @@ func (m *SandboxManager) Execute(ctx context.Context, req api.ExecuteRequest) (*
 		KernelPath: m.kernelPath,
 		RootfsPath: overlayPath,
 		TapDevice:  tap,
-		VcpuCount:  1,
-		MemSizeMib: 256,
+		VcpuCount:  clampVcpuCount(req.VcpuCount, m.defaultVcpuCount),
+		MemSizeMib: clampMemSizeMib(req.MemSizeMib, m.defaultMemSizeMib),
 		Timeout:    timeout,
 		Language:   req.Language,
 		Code:       req.Code,
@@ -203,24 +371,43 @@ func (m *SandboxManager) Execute(ctx context.Context, req api.ExecuteRequest) (*
 		return nil, fmt.Errorf("hypervisor boot failed: %w", err)
 	}
 
+	now := time.Now()
+	var pinned *pinnedEntry
 	m.mu.Lock()
 	m.sandboxes[sandboxID] = &activeEntry{
 		instance:  inst,
 		tap:       tap,
-		createdAt: time.Now(),
+		createdAt: now,
 	}
-	m.recentInstances[sandboxID] = inst
 	if isExplicitSandbox {
-		m.pinnedInstances[sandboxID] = inst
+		// Transfer TAP and overlay ownership to the pinnedEntry so they are NOT freed
+		// while the pinned microVM is still alive.
+		releaseTapOnExit = false
+		removeOverlayOnExit = false
+		pinned = &pinnedEntry{
+			instance:   inst,
+			tap:        tap,
+			createdAt:  now,
+			lastUsedAt: now,
+		}
+		m.pinnedInstances[sandboxID] = pinned
 	}
 	m.mu.Unlock()
+
+	if pinned != nil {
+		pinned.execMu.Lock()
+		defer pinned.execMu.Unlock()
+	}
 
 	defer func() {
 		m.mu.Lock()
 		delete(m.sandboxes, sandboxID)
-		_, isPinned := m.pinnedInstances[sandboxID]
+		p, stillPinned := m.pinnedInstances[sandboxID]
+		if stillPinned && p != nil {
+			p.lastUsedAt = time.Now()
+		}
 		m.mu.Unlock()
-		if !isPinned {
+		if !stillPinned {
 			_ = inst.Stop()
 		}
 	}()
@@ -252,12 +439,12 @@ func (m *SandboxManager) Branch(ctx context.Context, parentID string, newID stri
 
 	m.mu.RLock()
 	var parentInst Instance
-	if entry, ok := m.sandboxes[parentID]; ok {
+	var parentPinned *pinnedEntry
+	if p, ok := m.pinnedInstances[parentID]; ok {
+		parentPinned = p
+		parentInst = p.instance
+	} else if entry, ok := m.sandboxes[parentID]; ok {
 		parentInst = entry.instance
-	} else if inst, ok := m.pinnedInstances[parentID]; ok {
-		parentInst = inst
-	} else if inst, ok := m.recentInstances[parentID]; ok {
-		parentInst = inst
 	}
 	m.mu.RUnlock()
 
@@ -265,15 +452,32 @@ func (m *SandboxManager) Branch(ctx context.Context, parentID string, newID stri
 		return nil, fmt.Errorf("sandbox %s not found", parentID)
 	}
 
+	if parentPinned != nil {
+		parentPinned.execMu.Lock()
+		defer parentPinned.execMu.Unlock()
+	}
+
 	branchedInst, err := parentInst.Branch(ctx, newID)
 	if err != nil {
 		return nil, err
 	}
 
+	now := time.Now()
 	m.mu.Lock()
-	m.pinnedInstances[parentID] = parentInst
-	m.pinnedInstances[newID] = branchedInst
-	m.recentInstances[newID] = branchedInst
+	if parentPinned != nil {
+		parentPinned.lastUsedAt = now
+	} else {
+		m.pinnedInstances[parentID] = &pinnedEntry{
+			instance:   parentInst,
+			createdAt:  now,
+			lastUsedAt: now,
+		}
+	}
+	m.pinnedInstances[newID] = &pinnedEntry{
+		instance:   branchedInst,
+		createdAt:  now,
+		lastUsedAt: now,
+	}
 	m.mu.Unlock()
 
 	dur := time.Since(start).Milliseconds()
@@ -447,20 +651,30 @@ func (m *SandboxManager) AvailableTaps() int {
 	return m.netPool.Available()
 }
 
-// ActiveCount returns current running sandboxes.
+// ActiveCount returns the total number of live sandboxes (in-flight + pinned, deduplicated).
 func (m *SandboxManager) ActiveCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return len(m.sandboxes)
+
+	count := len(m.sandboxes)
+	for id := range m.pinnedInstances {
+		if _, inFlight := m.sandboxes[id]; !inFlight {
+			count++
+		}
+	}
+	return count
 }
 
-// ListSandboxes returns details on all active sandboxes.
+// ListSandboxes returns details on all live sandboxes (both currently executing and pinned/idle).
 func (m *SandboxManager) ListSandboxes() []api.SandboxInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	list := make([]api.SandboxInfo, 0, len(m.sandboxes))
+	seen := make(map[string]struct{}, len(m.sandboxes)+len(m.pinnedInstances))
+	list := make([]api.SandboxInfo, 0, len(m.sandboxes)+len(m.pinnedInstances))
+
 	for id, entry := range m.sandboxes {
+		seen[id] = struct{}{}
 		tapName := ""
 		ip := ""
 		if entry.tap != nil {
@@ -476,6 +690,27 @@ func (m *SandboxManager) ListSandboxes() []api.SandboxInfo {
 			CreatedAt: entry.createdAt,
 		})
 	}
+
+	for id, pinned := range m.pinnedInstances {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		tapName := ""
+		ip := ""
+		if pinned.tap != nil {
+			tapName = pinned.tap.Name
+			ip = pinned.tap.GuestIP
+		}
+		list = append(list, api.SandboxInfo{
+			ID:        id,
+			Driver:    m.hypervisor.Name(),
+			Status:    "idle",
+			TapDevice: tapName,
+			IPAddress: ip,
+			CreatedAt: pinned.createdAt,
+		})
+	}
+
 	return list
 }
 
@@ -484,27 +719,30 @@ func (m *SandboxManager) DestroySandbox(sandboxID string) error {
 	m.mu.Lock()
 	var inst Instance
 	var tap *network.TapDevice
+	var pinned *pinnedEntry
 	if entry, ok := m.sandboxes[sandboxID]; ok {
 		inst = entry.instance
 		tap = entry.tap
 		delete(m.sandboxes, sandboxID)
 	}
-	if pinned, ok := m.pinnedInstances[sandboxID]; ok {
+	if p, ok := m.pinnedInstances[sandboxID]; ok {
+		pinned = p
 		if inst == nil {
-			inst = pinned
+			inst = p.instance
+		}
+		if tap == nil {
+			tap = p.tap
 		}
 		delete(m.pinnedInstances, sandboxID)
-	}
-	if recent, ok := m.recentInstances[sandboxID]; ok {
-		if inst == nil {
-			inst = recent
-		}
-		delete(m.recentInstances, sandboxID)
 	}
 	m.mu.Unlock()
 
 	if inst == nil {
 		return fmt.Errorf("sandbox %s not found", sandboxID)
+	}
+	if pinned != nil {
+		pinned.execMu.Lock()
+		defer pinned.execMu.Unlock()
 	}
 	if tap != nil {
 		m.netPool.ReleaseTap(tap)
@@ -513,31 +751,47 @@ func (m *SandboxManager) DestroySandbox(sandboxID string) error {
 	return inst.Stop()
 }
 
-// Close gracefully releases all resources.
+// Close gracefully releases all resources and stops the background TTL reaper.
 func (m *SandboxManager) Close() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.closeOnce.Do(func() {
+		close(m.stopReaper)
+		<-m.reaperDone
 
-	for id, entry := range m.sandboxes {
-		_ = entry.instance.Stop()
-		if entry.tap != nil {
-			m.netPool.ReleaseTap(entry.tap)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+
+		for _, cancel := range m.jobCancels {
+			if cancel != nil {
+				cancel()
+			}
 		}
-		_ = m.overlayMgr.RemoveOverlay(id)
-	}
-	for _, inst := range m.pinnedInstances {
-		_ = inst.Stop()
-	}
-	m.sandboxes = make(map[string]*activeEntry)
-	m.pinnedInstances = make(map[string]Instance)
-	m.recentInstances = make(map[string]Instance)
 
-	if closer, ok := m.hypervisor.(interface{ Close() error }); ok {
-		_ = closer.Close()
-	}
+		for id, entry := range m.sandboxes {
+			_ = entry.instance.Stop()
+			if entry.tap != nil {
+				m.netPool.ReleaseTap(entry.tap)
+			}
+			_ = m.overlayMgr.RemoveOverlay(id)
+		}
+		for id, pinned := range m.pinnedInstances {
+			_ = pinned.instance.Stop()
+			if pinned.tap != nil {
+				m.netPool.ReleaseTap(pinned.tap)
+			}
+			_ = m.overlayMgr.RemoveOverlay(id)
+		}
+		m.sandboxes = make(map[string]*activeEntry)
+		m.pinnedInstances = make(map[string]*pinnedEntry)
+		m.jobs = make(map[string]*api.JobInfo)
+		m.jobCancels = make(map[string]context.CancelFunc)
 
-	_ = m.netPool.Close()
-	network.CleanupFirewallRules(m.logger)
-	m.overlayMgr.CleanupAll()
+		if closer, ok := m.hypervisor.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+
+		_ = m.netPool.Close()
+		network.CleanupFirewallRules(m.logger)
+		m.overlayMgr.CleanupAll()
+	})
 	return nil
 }

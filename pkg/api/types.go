@@ -4,13 +4,15 @@ import "time"
 
 // ExecuteRequest represents the execution payload sent by an AI agent or client.
 type ExecuteRequest struct {
-	Language  string            `json:"language"`             // e.g., "python", "bash", "node"
-	Code      string            `json:"code"`                 // raw code string or script
-	TimeoutMs int               `json:"timeout_ms,omitempty"` // max execution timeout in milliseconds
-	Stdin     string            `json:"stdin,omitempty"`      // optional stdin input
-	Env       map[string]string `json:"env,omitempty"`        // environment variables to pass
-	SandboxID string            `json:"sandbox_id,omitempty"` // optional existing sandbox ID or branch source
-	Async     bool              `json:"async,omitempty"`      // if true, runs in background and returns job_id immediately
+	Language   string            `json:"language"`               // e.g., "python", "bash", "node"
+	Code       string            `json:"code"`                   // raw code string or script
+	TimeoutMs  int               `json:"timeout_ms,omitempty"`   // max execution timeout in milliseconds
+	Stdin      string            `json:"stdin,omitempty"`        // optional stdin input
+	Env        map[string]string `json:"env,omitempty"`          // environment variables to pass
+	SandboxID  string            `json:"sandbox_id,omitempty"`   // optional existing sandbox ID or branch source
+	Async      bool              `json:"async,omitempty"`        // if true, runs in background and returns job_id immediately
+	VcpuCount  int64             `json:"vcpu_count,omitempty"`   // optional vCPU count (1-8)
+	MemSizeMib int64             `json:"mem_size_mib,omitempty"` // optional memory in MiB (128-4096)
 }
 
 // ExecuteResponse represents the result of code execution sent back to the agent.

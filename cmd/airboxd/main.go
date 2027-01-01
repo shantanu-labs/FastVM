@@ -22,6 +22,10 @@ func main() {
 		overlayDir          string
 		tapPoolSize         int
 		warmPoolSize        int
+		defaultVcpus        int64
+		defaultMemMib       int64
+		sandboxTTL          time.Duration
+		jobTTL              time.Duration
 		logLevel            string
 		apiKey              string
 		maxBodyBytes        int64
@@ -42,6 +46,10 @@ func main() {
 	flag.StringVar(&overlayDir, "overlay-dir", "", "Directory for ephemeral tmpfs/ext4 overlays")
 	flag.IntVar(&tapPoolSize, "tap-pool-size", 100, "Number of pre-warmed TAP network devices")
 	flag.IntVar(&warmPoolSize, "warm-pool-size", 10, "Number of pre-warmed Firecracker microVMs (0 for cold-boot mode)")
+	flag.Int64Var(&defaultVcpus, "vcpus", 1, "Default vCPU count per microVM (1-8)")
+	flag.Int64Var(&defaultMemMib, "mem-mib", 256, "Default memory in MiB per microVM (128-4096)")
+	flag.DurationVar(&sandboxTTL, "sandbox-ttl", 15*time.Minute, "Idle TTL before pinned/branched sandboxes are automatically reaped")
+	flag.DurationVar(&jobTTL, "job-ttl", 30*time.Minute, "Retention TTL for completed/cancelled background jobs")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
 	flag.StringVar(&apiKey, "api-key", "", "API key for Bearer/X-API-Key authentication (defaults to AIRBOX_API_KEY env var)")
 	flag.Int64Var(&maxBodyBytes, "max-body-bytes", api.DefaultMaxBodyBytes, "Maximum allowed HTTP request body size in bytes")
@@ -79,11 +87,15 @@ func main() {
 
 	// Initialize Sandbox Manager (Hypervisor driver, TAP pool, Overlay storage)
 	cfg := sandbox.Config{
-		KernelPath:   kernelPath,
-		RootfsPath:   rootfsPath,
-		OverlayDir:   overlayDir,
-		PoolSize:     tapPoolSize,
-		WarmPoolSize: warmPoolSize,
+		KernelPath:        kernelPath,
+		RootfsPath:        rootfsPath,
+		OverlayDir:        overlayDir,
+		PoolSize:          tapPoolSize,
+		WarmPoolSize:      warmPoolSize,
+		DefaultVcpuCount:  defaultVcpus,
+		DefaultMemSizeMib: defaultMemMib,
+		PinnedTTL:         sandboxTTL,
+		JobTTL:            jobTTL,
 		Jailer: sandbox.JailerConfig{
 			Enabled:       jailerEnabled,
 			BinaryPath:    jailerBin,
