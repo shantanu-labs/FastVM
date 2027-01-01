@@ -123,17 +123,19 @@ func (h *FirecrackerHypervisor) Prewarm(kernelPath, baseRootfs string, netPool n
 func (h *FirecrackerHypervisor) bootWarmSlot(slot int, tapDev *network.TapDevice) (*FirecrackerInstance, error) {
 	seq := atomic.AddUint64(&h.slotSeq, 1)
 	vmID := fmt.Sprintf("fc-slot-%d-%d", slot, seq)
+	// Keep jailed rootfs overlays on the same filesystem as ChrootBaseDir with a canonical
+	// filename ("rootfs.ext4") so NaiveChrootStrategy hard-linking and Firecracker LoadSnapshot
+	// restore use identical in-chroot paths across parent and branched VMs.
 	overlayDir := "/dev/shm/airbox-overlays"
+	overlayPath := fmt.Sprintf("%s/rootfs-%s.ext4", overlayDir, vmID)
 	if h.jailer.Enabled {
 		chrootBase := h.jailer.ChrootBaseDir
 		if chrootBase == "" {
 			chrootBase = "/srv/jailer"
 		}
-		// Keep jailed rootfs overlays on the same filesystem as ChrootBaseDir
-		// so Firecracker's NaiveChrootStrategy hard-link (os.Link) never fails with EXDEV.
-		overlayDir = filepath.Join(chrootBase, "overlays")
+		overlayDir = filepath.Join(chrootBase, "overlays", vmID)
+		overlayPath = filepath.Join(overlayDir, "rootfs.ext4")
 	}
-	overlayPath := fmt.Sprintf("%s/rootfs-%s.ext4", overlayDir, vmID)
 	if err := storage.MaterializeOverlay(h.baseRootfs, overlayPath); err != nil {
 		return nil, err
 	}
@@ -156,7 +158,7 @@ func (h *FirecrackerHypervisor) bootWarmSlot(slot int, tapDev *network.TapDevice
 		RootfsPath: overlayPath,
 		TapDevice:  tapDev,
 		VcpuCount:  1,
-		MemSizeMib: 128,
+		MemSizeMib: 256,
 		Timeout:    10 * time.Second,
 	}
 
@@ -179,19 +181,23 @@ func (h *FirecrackerHypervisor) bootWarmSlot(slot int, tapDev *network.TapDevice
 
 // FirecrackerInstance represents a live Firecracker VM.
 type FirecrackerInstance struct {
-	id         string
-	machine    *firecracker.Machine
-	ctx        context.Context
-	cancel     context.CancelFunc
-	socketPath string
-	vsockPath  string
-	jailDir    string
-	opts       SandboxOpts
-	logger     *logrus.Entry
-	hyp        *FirecrackerHypervisor
-	slot       int
-	pooled     bool
-	broken     bool
+	id            string
+	machine       *firecracker.Machine
+	ctx           context.Context
+	cancel        context.CancelFunc
+	socketPath    string
+	vsockPath     string
+	jailDir       string
+	snapMemPath   string
+	snapStatePath string
+	ownsRootfs    bool
+	ownsTap       bool
+	opts          SandboxOpts
+	logger        *logrus.Entry
+	hyp           *FirecrackerHypervisor
+	slot          int
+	pooled        bool
+	broken        bool
 }
 
 func (h *FirecrackerHypervisor) Start(ctx context.Context, opts SandboxOpts) (Instance, error) {
@@ -344,7 +350,7 @@ func (h *FirecrackerHypervisor) bootColdInstance(ctx context.Context, opts Sandb
 		CID:  3,
 	}
 
-	// 4. Assemble Firecracker Config (Firecracker v1.7+ enforces seccomp by default)
+	// 4. Assemble Firecracker Config (explicitly enable seccomp filtering)
 	cfg := firecracker.Config{
 		SocketPath:        socketPath,
 		KernelImagePath:   opts.KernelPath,
@@ -357,6 +363,7 @@ func (h *FirecrackerHypervisor) bootColdInstance(ctx context.Context, opts Sandb
 			MemSizeMib: firecracker.Int64(opts.MemSizeMib),
 			Smt:        firecracker.Bool(false),
 		},
+		Seccomp:   firecracker.SeccompConfig{Enabled: true},
 		JailerCfg: jailerCfg,
 		LogLevel:  "Error",
 	}
@@ -560,53 +567,288 @@ func (inst *FirecrackerInstance) ExecuteLang(ctx context.Context, language strin
 	return &resp, nil
 }
 
-func (inst *FirecrackerInstance) Branch(ctx context.Context, newID string) (Instance, error) {
-	inst.logger.Infof("Branching Firecracker microVM %s -> %s via PauseVM + CreateSnapshot", inst.id, newID)
+// restoreFromSnapshot boots a new Firecracker microVM directly from a previously
+// created VM state & memory snapshot via Firecracker's native LoadSnapshot API.
+func (h *FirecrackerHypervisor) restoreFromSnapshot(
+	ctx context.Context,
+	opts SandboxOpts,
+	memFilePath string,
+	snapshotPath string,
+	jailDir string,
+) (*FirecrackerInstance, error) {
+	log := h.logger.WithField("sandbox_id", opts.SandboxID)
+	vmCtx, vmCancel := context.WithCancel(ctx)
 
-	// 1. Export current guest Python state before pausing VM
+	socketPath := fmt.Sprintf("/tmp/firecracker-%s.sock", opts.SandboxID)
+	vsockPath := fmt.Sprintf("/tmp/vhost-%s.sock", opts.SandboxID)
+	_ = os.Remove(socketPath)
+	_ = os.Remove(vsockPath)
+
+	var jailerCfg *firecracker.JailerConfig
+	loadMemPath := memFilePath
+	loadSnapPath := snapshotPath
+
+	if h.jailer.Enabled {
+		fcBin, err := exec.LookPath("firecracker")
+		if err != nil {
+			fcBin = "/usr/local/bin/firecracker"
+		}
+		jailerBin := h.jailer.BinaryPath
+		if jailerBin == "" {
+			jailerBin = "/usr/local/bin/jailer"
+		}
+		chrootBase := h.jailer.ChrootBaseDir
+		if chrootBase == "" {
+			chrootBase = "/srv/jailer"
+		}
+		cgroupVer := h.jailer.CgroupVersion
+		if cgroupVer == "" {
+			cgroupVer = "2"
+		}
+		uid := h.jailer.UID
+		if uid <= 0 {
+			uid = 1000
+		}
+		gid := h.jailer.GID
+		if gid <= 0 {
+			gid = 1000
+		}
+
+		jailID := sanitizeJailID(opts.SandboxID)
+		if jailDir == "" {
+			jailDir = filepath.Join(chrootBase, filepath.Base(fcBin), jailID)
+		}
+		vsockPath = filepath.Join(jailDir, "root", "vhost.sock")
+		socketPath = "firecracker.sock"
+		loadMemPath = filepath.Base(memFilePath)
+		loadSnapPath = filepath.Base(snapshotPath)
+
+		numaNode := 0
+		jailerCfg = &firecracker.JailerConfig{
+			ID:             jailID,
+			UID:            &uid,
+			GID:            &gid,
+			NumaNode:       &numaNode,
+			ExecFile:       fcBin,
+			JailerBinary:   jailerBin,
+			ChrootBaseDir:  chrootBase,
+			CgroupVersion:  cgroupVer,
+			Daemonize:      false,
+			ChrootStrategy: firecracker.NewNaiveChrootStrategy(filepath.Base(opts.KernelPath)),
+		}
+	}
+
+	cfg := firecracker.Config{
+		SocketPath:        socketPath,
+		KernelImagePath:   opts.KernelPath,
+		Seccomp:           firecracker.SeccompConfig{Enabled: true},
+		JailerCfg:         jailerCfg,
+		LogLevel:          "Error",
+		DisableValidation: true,
+	}
+
+	machineOpts := []firecracker.Opt{
+		firecracker.WithSnapshot(loadMemPath, loadSnapPath, func(sc *firecracker.SnapshotConfig) {
+			sc.ResumeVM = true
+		}),
+	}
+	if jailerCfg == nil {
+		cmd := firecracker.VMCommandBuilder{}.
+			WithSocketPath(socketPath).
+			Build(vmCtx)
+		machineOpts = append(machineOpts, firecracker.WithProcessRunner(cmd))
+	}
+
+	machine, err := firecracker.NewMachine(vmCtx, cfg, machineOpts...)
+	if err != nil {
+		vmCancel()
+		return nil, fmt.Errorf("failed to init snapshot-restored machine: %w", err)
+	}
+
+	if err := machine.Start(vmCtx); err != nil {
+		vmCancel()
+		return nil, fmt.Errorf("failed to load Firecracker snapshot: %w", err)
+	}
+
+	log.Infof("Restored Firecracker microVM %s via LoadSnapshot (jailed=%v)", opts.SandboxID, jailerCfg != nil)
+	return &FirecrackerInstance{
+		id:            opts.SandboxID,
+		machine:       machine,
+		ctx:           vmCtx,
+		cancel:        vmCancel,
+		socketPath:    socketPath,
+		vsockPath:     vsockPath,
+		jailDir:       jailDir,
+		snapMemPath:   memFilePath,
+		snapStatePath: snapshotPath,
+		ownsRootfs:    true,
+		opts:          opts,
+		logger:        log,
+		hyp:           h,
+	}, nil
+}
+
+func (inst *FirecrackerInstance) Branch(ctx context.Context, newID string) (Instance, error) {
+	inst.logger.Infof("Branching Firecracker microVM %s -> %s via PauseVM + CreateSnapshot + CoW Rootfs", inst.id, newID)
+
+	// 1. Flush guest filesystem buffers and export Python interpreter state before pausing VM
+	_, _ = inst.ExecuteLang(ctx, "sh", "sync", "", nil)
 	var exportedStateB64 string
-	if expResp, err := inst.Execute(ctx, "__airbox_export__", "", nil); err == nil {
+	if expResp, err := inst.ExecuteLang(ctx, "python", "__airbox_export__", "", nil); err == nil {
 		exportedStateB64 = strings.TrimSpace(expResp.Stdout)
 	}
 
-	// 2. Pause the parent Firecracker microVM
+	// 2. Pause the parent Firecracker microVM so disk & memory state are consistent
 	if err := inst.machine.PauseVM(ctx); err != nil {
 		return nil, fmt.Errorf("failed to pause microVM %s for snapshot: %w", inst.id, err)
 	}
 
-	// 3. Create Firecracker VM state & memory snapshot in tmpfs
+	// 3. Create Firecracker VM state & memory snapshot + CoW clone of the parent's rootfs overlay
 	snapDir := "/dev/shm/airbox-overlays"
-	_ = os.MkdirAll(snapDir, 0755)
-	memFilePath := fmt.Sprintf("%s/snap-%s.mem", snapDir, newID)
-	snapshotPath := fmt.Sprintf("%s/snap-%s.vmstate", snapDir, newID)
-	_ = os.Remove(memFilePath)
-	_ = os.Remove(snapshotPath)
+	var memFilePath, snapshotPath, hostMemPath, hostSnapPath, branchRootfs string
+	if inst.jailDir != "" {
+		// Inside jailer chroot, paths are relative to <jailDir>/root/
+		memFilePath = fmt.Sprintf("snap-%s.mem", newID)
+		snapshotPath = fmt.Sprintf("snap-%s.vmstate", newID)
+		hostMemPath = filepath.Join(inst.jailDir, "root", memFilePath)
+		hostSnapPath = filepath.Join(inst.jailDir, "root", snapshotPath)
+		chrootBase := inst.hyp.jailer.ChrootBaseDir
+		if chrootBase == "" {
+			chrootBase = "/srv/jailer"
+		}
+		branchRootfs = filepath.Join(chrootBase, "overlays", newID, "rootfs.ext4")
+	} else {
+		_ = os.MkdirAll(snapDir, 0755)
+		memFilePath = fmt.Sprintf("%s/snap-%s.mem", snapDir, newID)
+		snapshotPath = fmt.Sprintf("%s/snap-%s.vmstate", snapDir, newID)
+		hostMemPath = memFilePath
+		hostSnapPath = snapshotPath
+		branchRootfs = fmt.Sprintf("%s/rootfs-%s.ext4", snapDir, newID)
+	}
+	_ = os.Remove(hostMemPath)
+	_ = os.Remove(hostSnapPath)
 
 	snapErr := inst.machine.CreateSnapshot(ctx, memFilePath, snapshotPath)
 
-	// 4. Resume the parent Firecracker microVM immediately after snapshot creation
+	// Clone the paused parent's rootfs ext4 overlay so ALL filesystem edits are preserved
+	var rootfsCloneErr error
+	if snapErr == nil && inst.opts.RootfsPath != "" {
+		rootfsCloneErr = storage.CloneOverlay(inst.opts.RootfsPath, branchRootfs)
+	}
+
+	// 4. Resume the parent Firecracker microVM immediately after snapshot + disk clone
 	if resumeErr := inst.machine.ResumeVM(ctx); resumeErr != nil {
 		inst.logger.Warnf("Failed to resume parent microVM %s after snapshot: %v", inst.id, resumeErr)
 	}
 	if snapErr != nil {
 		return nil, fmt.Errorf("failed to create Firecracker snapshot for %s: %w", inst.id, snapErr)
 	}
+	if rootfsCloneErr != nil {
+		_ = os.Remove(hostMemPath)
+		_ = os.Remove(hostSnapPath)
+		return nil, fmt.Errorf("failed to clone parent rootfs for branch %s: %w", newID, rootfsCloneErr)
+	}
 
-	// 5. Acquire a warm microVM instance for the branched sandbox and hydrate state snapshot
+	// 5. Try native Firecracker LoadSnapshot restore in chroot-isolated jailer mode.
+	// In jailed mode each microVM runs in its own chroot with canonical paths (rootfs.ext4,
+	// vhost.sock), so LoadSnapshot restores exact memory, processes, and CoW disk without
+	// colliding with the still-running parent VM.
+	if inst.jailDir != "" && inst.hyp != nil && inst.hyp.jailer.Enabled {
+		fcBin, err := exec.LookPath("firecracker")
+		if err != nil {
+			fcBin = "/usr/local/bin/firecracker"
+		}
+		chrootBase := inst.hyp.jailer.ChrootBaseDir
+		if chrootBase == "" {
+			chrootBase = "/srv/jailer"
+		}
+		uid, gid := inst.hyp.jailer.UID, inst.hyp.jailer.GID
+		if uid <= 0 {
+			uid = 1000
+		}
+		if gid <= 0 {
+			gid = 1000
+		}
+		childJailID := sanitizeJailID(newID)
+		childJailDir := filepath.Join(chrootBase, filepath.Base(fcBin), childJailID)
+		childRoot := filepath.Join(childJailDir, "root")
+		_ = os.MkdirAll(childRoot, 0700)
+
+		childMem := filepath.Join(childRoot, filepath.Base(hostMemPath))
+		childSnap := filepath.Join(childRoot, filepath.Base(hostSnapPath))
+		childRootfs := filepath.Join(childRoot, "rootfs.ext4")
+		_ = storage.CloneOverlay(hostMemPath, childMem)
+		_ = storage.CloneOverlay(hostSnapPath, childSnap)
+		_ = os.Link(branchRootfs, childRootfs)
+		_ = os.Chown(childMem, uid, gid)
+		_ = os.Chown(childSnap, uid, gid)
+		_ = os.Chown(childRootfs, uid, gid)
+		_ = os.Chown(childRoot, uid, gid)
+
+		// Clean up parent chroot's temporary snapshot files now that child has its own copies
+		_ = os.Remove(hostMemPath)
+		_ = os.Remove(hostSnapPath)
+
+		branchOpts := inst.opts
+		branchOpts.SandboxID = newID
+		branchOpts.RootfsPath = branchRootfs
+		branchOpts.Language = "python"
+
+		if restored, err := inst.hyp.restoreFromSnapshot(context.Background(), branchOpts, childMem, childSnap, childJailDir); err == nil {
+			if waitErr := restored.waitVsockReady(2 * time.Second); waitErr == nil {
+				inst.logger.Infof("Branched microVM %s -> %s via native LoadSnapshot", inst.id, newID)
+				return restored, nil
+			}
+			_ = restored.terminate()
+		} else {
+			inst.logger.Warnf("LoadSnapshot restore for %s fell back to CoW rootfs boot: %v", newID, err)
+			_ = os.RemoveAll(childJailDir)
+		}
+	}
+
+	// 6. Non-jailed (or fallback) path: boot a dedicated Firecracker microVM from the cloned
+	// CoW rootfs overlay (preserving all filesystem changes) and hydrate Python state.
+	// Use context.Background() so the branched microVM outlives the POST /branch HTTP request.
+	var branchTap *network.TapDevice
+	ownsTap := false
+	if inst.hyp != nil && inst.hyp.netPool != nil {
+		if tap, err := inst.hyp.netPool.AcquireTap(); err == nil {
+			branchTap = tap
+			ownsTap = true
+		}
+	}
+
 	branchOpts := inst.opts
 	branchOpts.SandboxID = newID
+	branchOpts.RootfsPath = branchRootfs
+	branchOpts.TapDevice = branchTap
 	branchOpts.Language = "python"
 
-	branchedInst, err := inst.hyp.Start(ctx, branchOpts)
+	branchedInst, err := inst.hyp.bootColdInstance(context.Background(), branchOpts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to allocate branched microVM %s: %w", newID, err)
+		if ownsTap && branchTap != nil {
+			inst.hyp.netPool.ReleaseTap(branchTap)
+		}
+		_ = os.Remove(branchRootfs)
+		_ = os.Remove(hostMemPath)
+		_ = os.Remove(hostSnapPath)
+		return nil, fmt.Errorf("failed to boot branched microVM %s: %w", newID, err)
+	}
+	branchedInst.ownsRootfs = true
+	branchedInst.ownsTap = ownsTap
+	branchedInst.snapMemPath = hostMemPath
+	branchedInst.snapStatePath = hostSnapPath
+
+	if err := branchedInst.waitVsockReady(5 * time.Second); err != nil {
+		_ = branchedInst.terminate()
+		return nil, fmt.Errorf("branched microVM %s vsock readiness failed: %w", newID, err)
 	}
 
 	if exportedStateB64 != "" {
-		_, _ = branchedInst.Execute(ctx, "__airbox_restore__:"+exportedStateB64, "", nil)
+		_, _ = branchedInst.ExecuteLang(ctx, "python", "__airbox_restore__:"+exportedStateB64, "", nil)
 	}
 
-	inst.logger.Infof("Branched microVM %s -> %s (snapshot: %s, mem: %s)", inst.id, newID, snapshotPath, memFilePath)
+	inst.logger.Infof("Branched microVM %s -> %s with CoW rootfs (%s) + snapshot (%s)", inst.id, newID, branchRootfs, hostSnapPath)
 	return branchedInst, nil
 }
 
@@ -701,8 +943,21 @@ func (inst *FirecrackerInstance) terminate() error {
 		_ = os.Remove(inst.socketPath)
 		_ = os.Remove(inst.vsockPath)
 	}
-	if inst.pooled {
+	if inst.snapMemPath != "" {
+		_ = os.Remove(inst.snapMemPath)
+	}
+	if inst.snapStatePath != "" {
+		_ = os.Remove(inst.snapStatePath)
+	}
+	if inst.pooled || inst.ownsRootfs {
 		_ = os.Remove(inst.opts.RootfsPath)
+		if inst.jailDir != "" {
+			_ = os.Remove(filepath.Dir(inst.opts.RootfsPath))
+		}
+	}
+	if inst.ownsTap && inst.hyp != nil && inst.hyp.netPool != nil && inst.opts.TapDevice != nil {
+		inst.hyp.netPool.ReleaseTap(inst.opts.TapDevice)
+		inst.ownsTap = false
 	}
 	return nil
 }

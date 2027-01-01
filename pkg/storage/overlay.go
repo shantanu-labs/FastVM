@@ -37,13 +37,24 @@ func NewOverlayManager(baseRootfsPath string, overlayDir string) (*OverlayManage
 	}, nil
 }
 
+// OverlayPath returns the deterministic overlay path for a sandbox ID.
+func (m *OverlayManager) OverlayPath(sandboxID string) string {
+	return filepath.Join(m.overlayDir, fmt.Sprintf("rootfs-%s.ext4", sandboxID))
+}
+
 // CreateOverlay registers a fast ephemeral overlay path for a sandbox instance.
 func (m *OverlayManager) CreateOverlay(sandboxID string) (string, error) {
 	m.mu.Lock()
-	overlayPath := filepath.Join(m.overlayDir, fmt.Sprintf("rootfs-%s.ext4", sandboxID))
+	overlayPath := m.OverlayPath(sandboxID)
 	m.activeOverlays[sandboxID] = overlayPath
 	m.mu.Unlock()
 	return overlayPath, nil
+}
+
+// CloneOverlay creates a sparse/reflink copy-on-write clone of an existing rootfs image
+// (used when branching a live sandbox so all filesystem changes are preserved in the branch).
+func CloneOverlay(srcRootfsPath, dstRootfsPath string) error {
+	return MaterializeOverlay(srcRootfsPath, dstRootfsPath)
 }
 
 // MaterializeOverlay copies the base rootfs using sparse/reflink copy when a cold VM boots.
