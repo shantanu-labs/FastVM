@@ -9,8 +9,9 @@ This directory contains the drop-in **`FastVMRuntime`** adapter connecting **[Op
 | Feature | OpenHands `DockerRuntime` (`runc`) | OpenHands `E2BRuntime` | **OpenHands `FastVMRuntime` (`airboxd`)** |
 | :--- | :--- | :--- | :--- |
 | **Isolation Boundary** | Shared Host Kernel (`cgroups`/`ns`) | Hardware KVM (Cloud SaaS) | **Hardware KVM (`Firecracker v1.7.0`)** |
-| **Execution Latency** | ~243 ms per exec (5–15s init) | ~100–250 ms (WAN RTT) | **8.0 ms P50 Server (`11.9 ms` RTT)** |
-| **Speculative Branching** | ❌ No (`git reset` mutates in-place) | ❌ No | **✅ Yes (`runtime.branch()`)** |
+| **Single-Action P50 (`IPythonRunCellAction`)** | `236.54 ms` (`125.2x slower`) | ~100–250 ms (WAN RTT) | **`1.89 ms` (Warm `AF_VSOCK` Pool)** |
+| **Full Multi-Action Session Turn P50** | `309.30 ms` (`30.0x slower`) | ~400–800 ms | **`10.30 ms`** |
+| **5-Branch MCTS Rollout P50** | `1185.03 ms` (`3.6x slower`, no branching) | ❌ No | **`328.96 ms` (`runtime.branch()`)** |
 | **Self-Hosted / MIT** | ✅ Yes | ❌ Commercial API Key | **✅ Yes (100% Open Source MIT)** |
 
 ---

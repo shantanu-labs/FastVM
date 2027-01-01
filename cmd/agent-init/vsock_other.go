@@ -11,6 +11,8 @@ import (
 
 func mountInitFilesystems(log *logrus.Logger) {}
 
+func prepareWorkspaceDir(uid, gid uint32) {}
+
 func startVsockServer(port int, log *logrus.Logger) {}
 
 func applySandboxCredentials(cmd *exec.Cmd, uid, gid uint32) {}

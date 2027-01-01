@@ -345,6 +345,7 @@ func main() {
 	log := logrus.New()
 	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
 	mountInitFilesystems(log)
+	prepareWorkspaceDir(sandboxUID, sandboxGID)
 	log.Info("Starting Airbox in-guest agent-init daemon...")
 
 	// Pre-warm in-guest Python interpreter

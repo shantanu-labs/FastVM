@@ -61,6 +61,18 @@ func mountInitFilesystems(log *logrus.Logger) {
 	_ = os.WriteFile("/proc/sys/kernel/threads-max", []byte("128\n"), 0644)
 }
 
+// prepareWorkspaceDir ensures /workspace exists and is owned by the unprivileged sandbox UID/GID
+// so coding agents (e.g. OpenHands) running as nobody (65534:65534) can read and write workspace files.
+func prepareWorkspaceDir(uid, gid uint32) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	_ = os.MkdirAll("/workspace", 0755)
+	if uid > 0 {
+		_ = os.Chown("/workspace", int(uid), int(gid))
+	}
+}
+
 // applySandboxCredentials drops child process privileges to an unprivileged UID/GID
 // and places the child in its own process group so timeouts can kill all descendants.
 func applySandboxCredentials(cmd *exec.Cmd, uid, gid uint32) {
