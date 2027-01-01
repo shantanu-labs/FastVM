@@ -59,15 +59,25 @@ gcloud auth login && gcloud config set project YOUR_GCP_PROJECT_ID
 ./scripts/compare-runtimes.sh --provision-gcp --runs 25
 ```
 
+### OpenHands Runtime Benchmark (`FastVMRuntime` vs. `DockerRuntime`)
+
+Measured via `./scripts/benchmark-openhands.sh --provision-gcp --runs 25` on the same GCP `n2-standard-2` KVM node:
+
+| OpenHands Workload | `FastVMRuntime` (KVM) | `DockerRuntime` (`runc`) | Speedup |
+| :--- | :---: | :---: | :---: |
+| **Single Action (`IPythonRunCellAction` P50)** | **`1.89 ms`** | `236.54 ms` | **`125.2x faster`** |
+| **Full Multi-Action Session Turn P50** | **`10.30 ms`** | `309.30 ms` | **`30.0x faster`** |
+| **5-Way MCTS / Tree-of-Thoughts Rollout P50** | **`328.96 ms`** | `1185.03 ms` | **`3.6x faster`** |
+
 ---
 
-## 🛠️ Core Engineering Highlights
+## 🛠️ Core Engineering & Security Highlights
 
-1. **Zero-CLI Netlink TAP Pooling (`pkg/network/netlink_linux.go`)**: Pre-allocates 100 point-to-point TAP interfaces (`tap0`..`tap99`) in dedicated `/30` subnets (`172.16.x.1/30` $\leftrightarrow$ `172.16.x.2/30`) using direct Linux Netlink sockets.
+1. **Zero-CLI Netlink TAP Pooling (`pkg/network/netlink_linux.go`)**: Pre-allocates 100 point-to-point TAP interfaces (`tap0`..`tap99`) in dedicated `/30` subnets (`172.16.x.1/30` $\leftrightarrow$ `172.16.x.2/30`) using direct Linux Netlink sockets, with per-UID/GID ownership for jailed VMMs.
 2. **Native `AF_VSOCK` Host↔Guest IPC (`cmd/agent-init/vsock_linux.go`)**: Host daemon communicates directly with the PID 1 in-guest `agent-init` daemon over `virtio-vsock` (`CID 3`, port `5000`), completely bypassing SSH, TCP, and host network stacks.
-3. **Speculative Agent State Branching (`POST /v1/sandboxes/{id}/branch`)**: Uses Firecracker's `PauseVM` $\rightarrow$ `CreateSnapshot` $\rightarrow$ `ResumeVM` lifecycle and `/dev/shm` tmpfs copy-on-write state cloning so coding agents can fork a running sandbox mid-task into parallel experiments without mutating the parent state.
-4. **Strict SSRF & Cloud Metadata Lockdown (`pkg/network/iptables_linux.go`)**: Automated `iptables` rules drop traffic to AWS/GCP Instance Metadata (`169.254.169.254/32`), RFC1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and the host `INPUT` chain.
-5. **In-Guest OOM & Fork-Bomb Hardening (`cmd/agent-init/`)**: Protects guest PID 1 via `/proc/1/oom_score_adj = -1000`, caps `/proc/sys/kernel/threads-max = 128`, and enforces per-payload process limits (`ulimit -u 32`).
+3. **Zero Dirty VM Reuse & Speculative CoW Branching (`POST /v1/sandboxes/{id}/branch`)**: Stateless warm-pool microVMs are terminated after use and asynchronously replenished with fresh clean VMs (zero cross-request leakage). `branch()` pauses the parent, creates a Firecracker VM snapshot, clones the parent's CoW rootfs overlay (preserving filesystem edits, `/workspace` files, and Python state), and restores via Firecracker `LoadSnapshot` / CoW boot.
+4. **Firecracker Jailer + Seccomp + Unprivileged Guest Execution**: Supports `--jailer` (chroot, unprivileged UID/GID drop, cgroups v2, Firecracker seccomp enabled). Inside every microVM, `agent-init` drops user code to `nobody` (`65534:65534`), enforces kernel `RLIMIT_NPROC=32` / `RLIMIT_NOFILE=256` / `RLIMIT_FSIZE=64MiB`, caps stdout/stderr at `1 MiB`, and protects PID 1 via `oom_score_adj = -1000`.
+5. **Hardened Control Plane & IPv4/IPv6 Egress Lockdown (`pkg/api/security.go`, `pkg/network/iptables_linux.go`)**: Constant-time `AIRBOX_API_KEY` (Bearer / `X-API-Key`) auth, `413` body size caps, per-IP `429` rate limiting, idle sandbox/job TTL reaping (`--sandbox-ttl`, `--job-ttl`), and dedicated `AIRBOX-INPUT`/`AIRBOX-FORWARD` chains dropping IPv4 (`169.254.0.0/16`, `100.64.0.0/10`, RFC1918, loopback, multicast) and all IPv6 traffic with automatic cleanup on shutdown.
 
 ---
 
@@ -138,8 +148,9 @@ cd FastVM
 # Build airboxd & agent-init (automatically injects /sbin/agent-init into assets/rootfs.ext4)
 make build
 
-# Start the Airbox daemon
-sudo ./bin/airboxd --port 8080 --kernel assets/vmlinux --rootfs assets/rootfs.ext4
+# Start the Airbox daemon (with API key auth, Firecracker jailer, and TTL reaping)
+export AIRBOX_API_KEY="change-me-in-production"
+sudo -E ./bin/airboxd --port 8080 --kernel assets/vmlinux --rootfs assets/rootfs.ext4 --jailer --sandbox-ttl 15m
 ```
 
 ### 2. Execute Code in a Firecracker MicroVM (`POST /v1/execute`)
@@ -226,12 +237,23 @@ make test
 
 ## ☸️ Production Deployment (Kubernetes)
 
-Deploy Airbox as a privileged `DaemonSet` on bare-metal or nested-virtualization Kubernetes nodes:
+Deploy Airbox as a hardened `DaemonSet` (with `--jailer`, minimal capabilities, and `AIRBOX_API_KEY` from secret `airbox-auth`) on bare-metal or nested-virtualization Kubernetes nodes:
 ```bash
 kubectl create namespace airbox-system
+kubectl -n airbox-system create secret generic airbox-auth --from-literal=api-key="$(openssl rand -hex 32)"
 kubectl apply -f deploy/k8s/daemonset.yaml
 kubectl apply -f deploy/k8s/service.yaml
 ```
+
+---
+
+## 🗺️ Limitations & Roadmap
+
+* **Linux KVM required for Firecracker:** Real hardware-isolated microVMs require a Linux host with `/dev/kvm` (bare-metal or nested virtualization such as GCP `n2` / AWS `.metal`). On macOS or non-KVM CI runners, `airboxd` automatically falls back to `mock-local` for local API/SDK development.
+* **Roadmap:**
+  * Per-VM network namespaces (`netns`) so live `LoadSnapshot` branches reuse `tap0` without falling back to CoW rootfs boot.
+  * Native file transfer API (`/v1/sandboxes/{id}/files`), SSE/WebSocket streaming output, and interactive PTY.
+  * Prometheus `/metrics` endpoint and multi-node sticky-session control-plane router.
 
 ---
 

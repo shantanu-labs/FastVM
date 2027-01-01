@@ -1,5 +1,5 @@
 # Multi-stage image to build rootfs.ext4 containing python, bash, node, and agent-init
-FROM golang:1.21-alpine AS builder
+FROM golang:1.24-alpine AS builder
 
 WORKDIR /src
 COPY go.mod go.sum* ./
@@ -20,7 +20,7 @@ RUN apk add --no-cache \
     curl
 
 COPY --from=builder /bin/agent-init /sbin/agent-init
-RUN chmod +x /sbin/agent-init
+RUN chmod 0755 /sbin/agent-init && mkdir -p /workspace && chown 65534:65534 /workspace
 
 # Set agent-init as guest entrypoint
 ENTRYPOINT ["/sbin/agent-init"]
