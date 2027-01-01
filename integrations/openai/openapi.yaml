@@ -1,0 +1,140 @@
+openapi: 3.1.0
+info:
+  title: FastVM (Airbox) MicroVM Sandbox API
+  description: Sub-20ms hardware-isolated AWS Firecracker microVM code execution and CoW state branching for ChatGPT Custom GPT Actions.
+  version: 0.2.0
+servers:
+  - url: https://your-fastvm-host.example.com
+    description: Replace with your HTTPS FastVM (airboxd) endpoint
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    ExecuteRequest:
+      type: object
+      required: [code]
+      properties:
+        language:
+          type: string
+          enum: [python, bash, sh, node]
+          default: python
+        code:
+          type: string
+        sandbox_id:
+          type: string
+          description: Optional ID to pin and reuse a stateful microVM across turns.
+        timeout_ms:
+          type: integer
+          default: 10000
+        async:
+          type: boolean
+          default: false
+    ExecuteResponse:
+      type: object
+      properties:
+        sandbox_id:
+          type: string
+        stdout:
+          type: string
+        stderr:
+          type: string
+        exit_code:
+          type: integer
+        duration_ms:
+          type: integer
+        is_timeout:
+          type: boolean
+    BranchRequest:
+      type: object
+      properties:
+        new_sandbox_id:
+          type: string
+    BranchResponse:
+      type: object
+      properties:
+        parent_sandbox_id:
+          type: string
+        sandbox_id:
+          type: string
+        driver:
+          type: string
+        duration_ms:
+          type: integer
+security:
+  - bearerAuth: []
+paths:
+  /v1/execute:
+    post:
+      operationId: executeCode
+      summary: Execute code inside a hardware-isolated Firecracker microVM
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExecuteRequest"
+      responses:
+        "200":
+          description: Execution result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExecuteResponse"
+  /v1/sandboxes/{id}/branch:
+    post:
+      operationId: branchSandbox
+      summary: Fork a stateful microVM into an isolated CoW branch
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BranchRequest"
+      responses:
+        "200":
+          description: Branched sandbox metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BranchResponse"
+  /v1/sandboxes:
+    get:
+      operationId: listSandboxes
+      summary: List running and idle pinned microVM sandboxes
+      responses:
+        "200":
+          description: List of sandboxes
+  /v1/sandboxes/{id}:
+    delete:
+      operationId: destroySandbox
+      summary: Terminate a pinned or branched microVM sandbox
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Sandbox terminated
+  /v1/jobs/{id}:
+    get:
+      operationId: getJob
+      summary: Poll an asynchronous background job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Job status and output
