@@ -794,7 +794,7 @@ func (inst *FirecrackerInstance) Branch(ctx context.Context, newID string) (Inst
 		branchOpts.RootfsPath = branchRootfs
 		branchOpts.Language = "python"
 
-		if restored, err := inst.hyp.restoreFromSnapshot(ctx, branchOpts, childMem, childSnap, childJailDir); err == nil {
+		if restored, err := inst.hyp.restoreFromSnapshot(context.Background(), branchOpts, childMem, childSnap, childJailDir); err == nil {
 			if waitErr := restored.waitVsockReady(2 * time.Second); waitErr == nil {
 				inst.logger.Infof("Branched microVM %s -> %s via native LoadSnapshot", inst.id, newID)
 				return restored, nil
@@ -808,6 +808,7 @@ func (inst *FirecrackerInstance) Branch(ctx context.Context, newID string) (Inst
 
 	// 6. Non-jailed (or fallback) path: boot a dedicated Firecracker microVM from the cloned
 	// CoW rootfs overlay (preserving all filesystem changes) and hydrate Python state.
+	// Use context.Background() so the branched microVM outlives the POST /branch HTTP request.
 	var branchTap *network.TapDevice
 	ownsTap := false
 	if inst.hyp != nil && inst.hyp.netPool != nil {
@@ -823,7 +824,7 @@ func (inst *FirecrackerInstance) Branch(ctx context.Context, newID string) (Inst
 	branchOpts.TapDevice = branchTap
 	branchOpts.Language = "python"
 
-	branchedInst, err := inst.hyp.bootColdInstance(ctx, branchOpts)
+	branchedInst, err := inst.hyp.bootColdInstance(context.Background(), branchOpts)
 	if err != nil {
 		if ownsTap && branchTap != nil {
 			inst.hyp.netPool.ReleaseTap(branchTap)

@@ -346,9 +346,17 @@ func (m *SandboxManager) Execute(ctx context.Context, req api.ExecuteRequest) (*
 		}
 	}()
 
-	// 3. Configure boot context
-	bootCtx, bootCancel := context.WithCancel(ctx)
-	defer bootCancel()
+	// 3. Configure boot context.
+	// Pinned sandboxes must outlive the triggering HTTP request, so use context.Background()
+	// instead of deriving from the request ctx (which cancels on HTTP response).
+	var bootCtx context.Context
+	var bootCancel context.CancelFunc
+	if isExplicitSandbox {
+		bootCtx = context.Background()
+	} else {
+		bootCtx, bootCancel = context.WithCancel(ctx)
+		defer bootCancel()
+	}
 
 	// 4. Assemble MicroVM Options
 	opts := SandboxOpts{
