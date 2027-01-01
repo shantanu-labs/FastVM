@@ -20,6 +20,12 @@ type NetlinkPool struct {
 // In unprivileged test environments without CAP_NET_ADMIN, it gracefully falls back
 // to an in-memory simulated TAP pool so unit and adversarial tests can run without root.
 func NewNetlinkPool(size int, logger *logrus.Logger) (NetworkPool, error) {
+	return NewNetlinkPoolWithOwner(size, 0, 0, logger)
+}
+
+// NewNetlinkPoolWithOwner initializes a pool of pre-warmed TAP devices owned by the given
+// UID/GID (required when running Firecracker inside the unprivileged jailer).
+func NewNetlinkPoolWithOwner(size int, ownerUID, ownerGID int, logger *logrus.Logger) (NetworkPool, error) {
 	pool := &NetlinkPool{
 		BasePool: NewBasePool(),
 		log:      logger,
@@ -41,6 +47,14 @@ func NewNetlinkPool(size int, logger *logrus.Logger) (NetworkPool, error) {
 		hostIPStr := fmt.Sprintf("172.16.%d.%d/30", thirdOctet, fourthOctetHost)
 		guestIPStr := fmt.Sprintf("172.16.%d.%d", thirdOctet, fourthOctetGuest)
 
+		// If an unprivileged owner UID/GID is requested, recreate any stale root-owned TAP
+		// so the jailed Firecracker process has permission to open it.
+		if ownerUID > 0 {
+			if existing, errGet := netlink.LinkByName(tapName); errGet == nil {
+				_ = netlink.LinkDel(existing)
+			}
+		}
+
 		// Create or reuse tuntap link via netlink
 		linkAttrs := netlink.NewLinkAttrs()
 		linkAttrs.Name = tapName
@@ -48,6 +62,13 @@ func NewNetlinkPool(size int, logger *logrus.Logger) (NetworkPool, error) {
 		tuntap := &netlink.Tuntap{
 			LinkAttrs: linkAttrs,
 			Mode:      netlink.TUNTAP_MODE_TAP,
+			Flags:     netlink.TUNTAP_NO_PI | netlink.TUNTAP_ONE_QUEUE,
+		}
+		if ownerUID > 0 {
+			tuntap.Owner = uint32(ownerUID)
+		}
+		if ownerGID > 0 {
+			tuntap.Group = uint32(ownerGID)
 		}
 
 		if err := netlink.LinkAdd(tuntap); err != nil {

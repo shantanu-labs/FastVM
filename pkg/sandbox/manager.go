@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -56,7 +57,26 @@ func NewManager(cfg Config, logger *logrus.Logger) (*SandboxManager, error) {
 		jailerCfg.ConfigureJailer(cfg.Jailer)
 	}
 
-	pool, err := network.NewNetlinkPool(cfg.PoolSize, logger)
+	tapUID, tapGID := 0, 0
+	if cfg.Jailer.Enabled {
+		tapUID = cfg.Jailer.UID
+		if tapUID <= 0 {
+			tapUID = 1000
+		}
+		tapGID = cfg.Jailer.GID
+		if tapGID <= 0 {
+			tapGID = 1000
+		}
+		if cfg.OverlayDir == "" {
+			chrootBase := cfg.Jailer.ChrootBaseDir
+			if chrootBase == "" {
+				chrootBase = "/srv/jailer"
+			}
+			cfg.OverlayDir = filepath.Join(chrootBase, "overlays")
+		}
+	}
+
+	pool, err := network.NewNetlinkPoolWithOwner(cfg.PoolSize, tapUID, tapGID, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init network pool: %w", err)
 	}
