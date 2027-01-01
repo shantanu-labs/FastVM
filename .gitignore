@@ -9,6 +9,8 @@ hidden/
 *.mem
 benchmark_gantt.html
 ~$*
+.venv/
+.venv-openhands/
 __pycache__/
 *.pyc
 

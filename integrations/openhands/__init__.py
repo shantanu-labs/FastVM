@@ -4,10 +4,12 @@ from .fastvm_runtime import (
     IPythonRunCellAction,
     FileReadAction,
     FileWriteAction,
+    FileEditAction,
     CmdOutputObservation,
     IPythonRunCellObservation,
     FileReadObservation,
     FileWriteObservation,
+    FileEditObservation,
     ErrorObservation,
 )
 
@@ -17,9 +19,11 @@ __all__ = [
     "IPythonRunCellAction",
     "FileReadAction",
     "FileWriteAction",
+    "FileEditAction",
     "CmdOutputObservation",
     "IPythonRunCellObservation",
     "FileReadObservation",
     "FileWriteObservation",
+    "FileEditObservation",
     "ErrorObservation",
 ]

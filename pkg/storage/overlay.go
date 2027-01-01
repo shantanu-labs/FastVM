@@ -58,7 +58,7 @@ func MaterializeOverlay(baseRootfsPath, overlayPath string) error {
 	return nil
 }
 
-// RemoveOverlay deletes the temporary overlay file for the given sandbox.
+// RemoveOverlay deletes the temporary overlay and any branch snapshot files for the given sandbox.
 func (m *OverlayManager) RemoveOverlay(sandboxID string) error {
 	m.mu.Lock()
 	overlayPath, exists := m.activeOverlays[sandboxID]
@@ -67,6 +67,11 @@ func (m *OverlayManager) RemoveOverlay(sandboxID string) error {
 	}
 	delete(m.activeOverlays, sandboxID)
 	m.mu.Unlock()
+
+	_ = os.Remove(filepath.Join(m.overlayDir, fmt.Sprintf("snap-%s.mem", sandboxID)))
+	_ = os.Remove(filepath.Join(m.overlayDir, fmt.Sprintf("snap-%s.vmstate", sandboxID)))
+	_ = os.Remove(fmt.Sprintf("/dev/shm/airbox-overlays/snap-%s.mem", sandboxID))
+	_ = os.Remove(fmt.Sprintf("/dev/shm/airbox-overlays/snap-%s.vmstate", sandboxID))
 
 	if err := os.Remove(overlayPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove overlay %s: %w", overlayPath, err)

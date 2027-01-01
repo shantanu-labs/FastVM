@@ -136,3 +136,105 @@ func TestOpenHandsPythonAdapterAndMCTSDemo(t *testing.T) {
 		t.Errorf("expected winning branch oh-branch-patch-2, got:\n%s", outputStr)
 	}
 }
+
+func TestOpenHandsAPIKeyAuthAndFileOperations(t *testing.T) {
+	log := logrus.New()
+	log.SetLevel(logrus.PanicLevel)
+
+	mgr, err := sandbox.NewManager(sandbox.Config{
+		PoolSize:   10,
+		OverlayDir: t.TempDir(),
+	}, log)
+	if err != nil {
+		t.Fatalf("failed to create manager: %v", err)
+	}
+	defer mgr.Close()
+
+	const testAPIKey = "oh-secret-test-key"
+	server := api.NewServerWithSecurity(mgr, log, api.SecurityConfig{
+		APIKey:       testAPIKey,
+		MaxBodyBytes: api.DefaultMaxBodyBytes,
+	})
+	ts := httptest.NewServer(server.Routes())
+	defer ts.Close()
+
+	workDir := t.TempDir()
+	repoRoot, _ := filepath.Abs(filepath.Join("..", ".."))
+
+	pyTest := `
+import os, pathlib, sys, tempfile, zipfile
+sys.path.insert(0, sys.argv[1])
+from integrations.openhands import (
+    FastVMRuntime,
+    FileEditAction,
+    FileReadAction,
+    FileWriteAction,
+    IPythonRunCellAction,
+)
+
+url = sys.argv[2]
+api_key = sys.argv[3]
+work_dir = pathlib.Path(sys.argv[4])
+
+# 1. Verify unauthenticated runtime is rejected with HTTP 401
+unauth = FastVMRuntime(base_url=url, api_key="")
+try:
+    unauth.connect_sync()
+    raise AssertionError("expected 401 for unauthenticated FastVMRuntime")
+except RuntimeError as e:
+    assert "401" in str(e), f"expected 401 error, got: {e}"
+
+# 2. Verify authenticated runtime works via AIRBOX_API_KEY env var & propagates key to branch()
+os.environ["AIRBOX_API_KEY"] = api_key
+rt = FastVMRuntime(base_url=url, sandbox_id="oh-auth-test")
+try:
+    rt.connect_sync()
+    rt.run_ipython(IPythonRunCellAction(code="val = 10"))
+    child = rt.branch("oh-auth-branch")
+    try:
+        obs = child.run_ipython(IPythonRunCellAction(code="val += 5; print(val)"))
+        assert obs.content.strip() == "15", f"unexpected branch output: {obs.content!r}"
+    finally:
+        child.close()
+
+    # 3. Verify write, edit (old_str/new_str), read, list_files
+    target_file = str(work_dir / "app.py")
+    rt.write(FileWriteAction(path=target_file, content="def greet():\n    return 'hello'\n"))
+    edit_obs = rt.edit(FileEditAction(path=target_file, old_str="'hello'", new_str="'fastvm'"))
+    assert "'fastvm'" in edit_obs.content, f"edit failed: {edit_obs}"
+    read_obs = rt.read(FileReadAction(path=target_file))
+    assert "'fastvm'" in read_obs.content, f"read failed: {read_obs}"
+
+    entries = rt.list_files(str(work_dir))
+    assert "app.py" in entries, f"app.py missing from list_files: {entries}"
+
+    # 4. Verify copy_to (recursive directory) and copy_from (returns valid .zip)
+    src_dir = pathlib.Path(tempfile.mkdtemp(prefix="oh-src-"))
+    (src_dir / "nested").mkdir()
+    (src_dir / "nested" / "data.txt").write_text("copied-content")
+    dest_dir = str(work_dir / "copied")
+    rt.copy_to(str(src_dir), dest_dir, recursive=True)
+
+    zip_path = rt.copy_from(dest_dir)
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = zf.namelist()
+            assert "nested/data.txt" in names, f"missing nested/data.txt in {names}"
+            assert zf.read("nested/data.txt").decode() == "copied-content"
+    finally:
+        zip_path.unlink(missing_ok=True)
+finally:
+    rt.close()
+
+print("OPENHANDS_AUTH_AND_FS_OK")
+`
+
+	cmd := exec.Command("python3", "-c", pyTest, repoRoot, ts.URL, testAPIKey, workDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("OpenHands auth & file ops test failed: %v\nOutput:\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "OPENHANDS_AUTH_AND_FS_OK") {
+		t.Fatalf("expected OPENHANDS_AUTH_AND_FS_OK, got:\n%s", string(out))
+	}
+}
