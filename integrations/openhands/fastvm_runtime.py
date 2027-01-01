@@ -42,10 +42,7 @@ try:
 
     OPENHANDS_AVAILABLE = True
 except ImportError:
-    OPENHANDS_AVAILABLE = (
-        importlib.util.find_spec("openhands.sdk") is not None
-        or importlib.util.find_spec("openhands") is not None
-    )
+    OPENHANDS_AVAILABLE = importlib.util.find_spec("openhands") is not None
 
     @dataclass
     class CmdRunAction:  # type: ignore[no-redef]
