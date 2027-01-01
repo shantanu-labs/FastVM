@@ -214,11 +214,20 @@ curl -X DELETE http://localhost:8080/v1/jobs/job-4a9c18e2
 ```
 
 ### 5. OpenHands Integration & MCTS Speculative Branching (`integrations/openhands`)
-Drop-in [`FastVMRuntime`](integrations/openhands/fastvm_runtime.py) adapter for [OpenHands](https://github.com/All-Hands-AI/OpenHands) supporting `CmdRunAction`, `IPythonRunCellAction`, `FileReadAction`, `FileWriteAction`, and `runtime.branch()` for parallel Tree-of-Thoughts / MCTS rollouts:
+Drop-in [`FastVMRuntime`](integrations/openhands/fastvm_runtime.py) adapter for [OpenHands](https://github.com/All-Hands-AI/OpenHands) supporting `CmdRunAction`, `IPythonRunCellAction`, `FileReadAction`, `FileWriteAction`, `FileEditAction`, `list_files`, `copy_to`, `copy_from`, and `runtime.branch()` for parallel Tree-of-Thoughts / MCTS rollouts:
 ```bash
 python3 integrations/openhands/examples/mcts_branching_demo.py --url http://localhost:8080
 ```
 See [`integrations/openhands/README.md`](integrations/openhands/README.md) for full integration instructions.
+
+### 6. Claude Code, Claude Desktop, Google Antigravity & ChatGPT / OpenAI (`integrations/mcp`, `integrations/openai`)
+FastVM includes a **zero-dependency MCP server** (`integrations/mcp/fastvm_mcp_server.py`) that plugs directly into **Claude Code**, **Claude Desktop**, **Google Antigravity**, and **Cursor**, plus native **OpenAI Function Calling** tools and a **ChatGPT Custom GPT OpenAPI 3.1 spec**:
+```bash
+# Add FastVM to Claude Code in 1 line
+claude mcp add fastvm -e SANDBOX_API_URL=http://localhost:8080 -e AIRBOX_API_KEY=your-secret \
+  -- python3 /path/to/FastVM/integrations/mcp/fastvm_mcp_server.py
+```
+See [`integrations/mcp/README.md`](integrations/mcp/README.md) for Claude Desktop, Antigravity (`mcp_config.json`), OpenAI Python SDK (`FastVMOpenAITools`), and ChatGPT Custom GPT Actions (`integrations/openai/openapi.yaml`) setup.
 
 ---
 
