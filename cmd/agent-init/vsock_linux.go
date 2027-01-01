@@ -6,6 +6,7 @@ package main
 import (
 	"net"
 	"os"
+	"os/exec"
 	"syscall"
 	"time"
 
@@ -53,10 +54,35 @@ func mountInitFilesystems(log *logrus.Logger) {
 	_ = syscall.Mount("sysfs", "/sys", "sysfs", 0, "")
 	_ = syscall.Mount("devtmpfs", "/dev", "devtmpfs", 0, "")
 	_ = syscall.Mount("tmpfs", "/tmp", "tmpfs", 0, "")
+	_ = os.Chmod("/tmp", 01777)
 
 	// Protect PID 1 (agent-init) from guest kernel OOM-killer and cap max threads to contain fork bombs
 	_ = os.WriteFile("/proc/1/oom_score_adj", []byte("-1000\n"), 0644)
 	_ = os.WriteFile("/proc/sys/kernel/threads-max", []byte("128\n"), 0644)
+}
+
+// applySandboxCredentials drops child process privileges to an unprivileged UID/GID
+// and places the child in its own process group so timeouts can kill all descendants.
+func applySandboxCredentials(cmd *exec.Cmd, uid, gid uint32) {
+	attr := &syscall.SysProcAttr{
+		Setpgid: true,
+	}
+	if os.Geteuid() == 0 && uid > 0 {
+		attr.Credential = &syscall.Credential{
+			Uid: uid,
+			Gid: gid,
+		}
+	}
+	cmd.SysProcAttr = attr
+}
+
+// killProcessGroup terminates the child process and all processes in its process group.
+func killProcessGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	_ = cmd.Process.Kill()
 }
 
 func startVsockServer(port int, log *logrus.Logger) {

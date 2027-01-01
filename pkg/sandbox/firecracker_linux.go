@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,9 +32,22 @@ type FirecrackerHypervisor struct {
 	warmEnabled  bool
 	baseRootfs   string
 	kernelPath   string
+	netPool      network.NetworkPool
+	jailer       JailerConfig
 	slotSeq      uint64
+	closed       atomic.Bool
+	replenishWG  sync.WaitGroup
 	fallbackOnce sync.Once
 	fallback     *MockHypervisor
+}
+
+// ConfigureJailer sets the Firecracker jailer configuration (chroot, UID/GID drop, cgroups).
+func (h *FirecrackerHypervisor) ConfigureJailer(cfg JailerConfig) {
+	h.jailer = cfg
+	if cfg.Enabled {
+		h.logger.Infof("Firecracker jailer enabled (bin=%s, uid=%d, gid=%d, chroot=%s, cgroup=v%s)",
+			cfg.BinaryPath, cfg.UID, cfg.GID, cfg.ChrootBaseDir, cfg.CgroupVersion)
+	}
 }
 
 func (h *FirecrackerHypervisor) getFallback() *MockHypervisor {
@@ -75,6 +89,7 @@ func (h *FirecrackerHypervisor) Prewarm(kernelPath, baseRootfs string, netPool n
 	}
 	h.kernelPath = kernelPath
 	h.baseRootfs = baseRootfs
+	h.netPool = netPool
 	if count <= 0 {
 		h.warmEnabled = false
 		h.logger.Infof("Warm microVM pool disabled (--warm-pool-size=0); running in cold-boot mode")
@@ -108,9 +123,31 @@ func (h *FirecrackerHypervisor) Prewarm(kernelPath, baseRootfs string, netPool n
 func (h *FirecrackerHypervisor) bootWarmSlot(slot int, tapDev *network.TapDevice) (*FirecrackerInstance, error) {
 	seq := atomic.AddUint64(&h.slotSeq, 1)
 	vmID := fmt.Sprintf("fc-slot-%d-%d", slot, seq)
-	overlayPath := fmt.Sprintf("/dev/shm/airbox-overlays/rootfs-%s.ext4", vmID)
+	overlayDir := "/dev/shm/airbox-overlays"
+	if h.jailer.Enabled {
+		chrootBase := h.jailer.ChrootBaseDir
+		if chrootBase == "" {
+			chrootBase = "/srv/jailer"
+		}
+		// Keep jailed rootfs overlays on the same filesystem as ChrootBaseDir
+		// so Firecracker's NaiveChrootStrategy hard-link (os.Link) never fails with EXDEV.
+		overlayDir = filepath.Join(chrootBase, "overlays")
+	}
+	overlayPath := fmt.Sprintf("%s/rootfs-%s.ext4", overlayDir, vmID)
 	if err := storage.MaterializeOverlay(h.baseRootfs, overlayPath); err != nil {
 		return nil, err
+	}
+	if h.jailer.Enabled {
+		uid := h.jailer.UID
+		if uid <= 0 {
+			uid = 1000
+		}
+		gid := h.jailer.GID
+		if gid <= 0 {
+			gid = 1000
+		}
+		_ = os.Chown(overlayPath, uid, gid)
+		_ = os.Chmod(overlayPath, 0660)
 	}
 
 	opts := SandboxOpts{
@@ -148,6 +185,7 @@ type FirecrackerInstance struct {
 	cancel     context.CancelFunc
 	socketPath string
 	vsockPath  string
+	jailDir    string
 	opts       SandboxOpts
 	logger     *logrus.Entry
 	hyp        *FirecrackerHypervisor
@@ -242,13 +280,71 @@ func (h *FirecrackerHypervisor) bootColdInstance(ctx context.Context, opts Sandb
 	}
 
 	// 3. Guest VSOCK Device
+	// When running under Firecracker jailer, the vsock UDS path inside the chroot is relative
+	// ("vhost.sock"), while the host connects to <chrootBase>/<fcBinName>/<jailID>/root/vhost.sock.
+	guestVsockPath := vsockPath
+	jailDir := ""
+	var jailerCfg *firecracker.JailerConfig
+	if h.jailer.Enabled {
+		fcBin, err := exec.LookPath("firecracker")
+		if err != nil {
+			fcBin = "/usr/local/bin/firecracker"
+		}
+		jailerBin := h.jailer.BinaryPath
+		if jailerBin == "" {
+			jailerBin = "/usr/local/bin/jailer"
+		}
+		chrootBase := h.jailer.ChrootBaseDir
+		if chrootBase == "" {
+			chrootBase = "/srv/jailer"
+		}
+		cgroupVer := h.jailer.CgroupVersion
+		if cgroupVer == "" {
+			cgroupVer = "2"
+		}
+		uid := h.jailer.UID
+		if uid <= 0 {
+			uid = 1000
+		}
+		gid := h.jailer.GID
+		if gid <= 0 {
+			gid = 1000
+		}
+
+		jailID := sanitizeJailID(opts.SandboxID)
+		jailDir = filepath.Join(chrootBase, filepath.Base(fcBin), jailID)
+		guestVsockPath = "vhost.sock"
+		vsockPath = filepath.Join(jailDir, "root", "vhost.sock")
+		socketPath = "firecracker.sock"
+
+		// Ensure rootfs overlay is readable/writable by the jailed UID/GID and on the same FS as chrootBase
+		if opts.RootfsPath != "" {
+			_ = os.Chown(opts.RootfsPath, uid, gid)
+			_ = os.Chmod(opts.RootfsPath, 0660)
+		}
+
+		numaNode := 0
+		jailerCfg = &firecracker.JailerConfig{
+			ID:             jailID,
+			UID:            &uid,
+			GID:            &gid,
+			NumaNode:       &numaNode,
+			ExecFile:       fcBin,
+			JailerBinary:   jailerBin,
+			ChrootBaseDir:  chrootBase,
+			CgroupVersion:  cgroupVer,
+			Daemonize:      false,
+			ChrootStrategy: firecracker.NewNaiveChrootStrategy(filepath.Base(opts.KernelPath)),
+		}
+	}
+
 	vsockDev := firecracker.VsockDevice{
 		ID:   "vhost-vsock",
-		Path: vsockPath,
+		Path: guestVsockPath,
 		CID:  3,
 	}
 
-	// 4. Assemble Firecracker Config
+	// 4. Assemble Firecracker Config (Firecracker v1.7+ enforces seccomp by default)
 	cfg := firecracker.Config{
 		SocketPath:        socketPath,
 		KernelImagePath:   opts.KernelPath,
@@ -261,14 +357,19 @@ func (h *FirecrackerHypervisor) bootColdInstance(ctx context.Context, opts Sandb
 			MemSizeMib: firecracker.Int64(opts.MemSizeMib),
 			Smt:        firecracker.Bool(false),
 		},
-		LogLevel: "Error",
+		JailerCfg: jailerCfg,
+		LogLevel:  "Error",
 	}
 
-	cmd := firecracker.VMCommandBuilder{}.
-		WithSocketPath(socketPath).
-		Build(vmCtx)
+	var machineOpts []firecracker.Opt
+	if jailerCfg == nil {
+		cmd := firecracker.VMCommandBuilder{}.
+			WithSocketPath(socketPath).
+			Build(vmCtx)
+		machineOpts = append(machineOpts, firecracker.WithProcessRunner(cmd))
+	}
 
-	machine, err := firecracker.NewMachine(vmCtx, cfg, firecracker.WithProcessRunner(cmd))
+	machine, err := firecracker.NewMachine(vmCtx, cfg, machineOpts...)
 	if err != nil {
 		vmCancel()
 		return nil, fmt.Errorf("failed to init firecracker machine: %w", err)
@@ -279,7 +380,7 @@ func (h *FirecrackerHypervisor) bootColdInstance(ctx context.Context, opts Sandb
 		return nil, fmt.Errorf("failed to boot microVM: %w", err)
 	}
 
-	log.Infof("Firecracker microVM %s booted successfully", opts.SandboxID)
+	log.Infof("Firecracker microVM %s booted successfully (jailed=%v)", opts.SandboxID, jailerCfg != nil)
 
 	return &FirecrackerInstance{
 		id:         opts.SandboxID,
@@ -288,10 +389,30 @@ func (h *FirecrackerHypervisor) bootColdInstance(ctx context.Context, opts Sandb
 		cancel:     vmCancel,
 		socketPath: socketPath,
 		vsockPath:  vsockPath,
+		jailDir:    jailDir,
 		opts:       opts,
 		logger:     log,
 		hyp:        h,
 	}, nil
+}
+
+// sanitizeJailID ensures the Firecracker jailer ID only contains alphanumeric characters and hyphens (<=64 chars).
+func sanitizeJailID(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "airbox-vm"
+	}
+	return b.String()
 }
 
 func (inst *FirecrackerInstance) waitVsockReady(maxWait time.Duration) error {
@@ -330,10 +451,11 @@ func (inst *FirecrackerInstance) ID() string {
 
 // GuestPayload format sent over VSOCK to agent-init inside guest.
 type GuestPayload struct {
-	Language string            `json:"language"`
-	Code     string            `json:"code"`
-	Stdin    string            `json:"stdin,omitempty"`
-	Env      map[string]string `json:"env,omitempty"`
+	Language  string            `json:"language"`
+	Code      string            `json:"code"`
+	Stdin     string            `json:"stdin,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	TimeoutMs int64             `json:"timeout_ms,omitempty"`
 }
 
 func (inst *FirecrackerInstance) Execute(ctx context.Context, code string, stdin string, env map[string]string) (*api.ExecuteResponse, error) {
@@ -392,19 +514,27 @@ func (inst *FirecrackerInstance) ExecuteLang(ctx context.Context, language strin
 	defer conn.Close()
 
 	execStart := time.Now()
+	var timeoutMs int64
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
+		timeoutMs = time.Until(deadline).Milliseconds()
 	} else if inst.opts.Timeout > 0 {
 		_ = conn.SetDeadline(execStart.Add(inst.opts.Timeout))
+		timeoutMs = inst.opts.Timeout.Milliseconds()
 	} else {
 		_ = conn.SetDeadline(execStart.Add(10 * time.Second))
+		timeoutMs = 10000
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 1
 	}
 
 	payload := GuestPayload{
-		Language: language,
-		Code:     code,
-		Stdin:    stdin,
-		Env:      env,
+		Language:  language,
+		Code:      code,
+		Stdin:     stdin,
+		Env:       env,
+		TimeoutMs: timeoutMs,
 	}
 
 	if err := json.NewEncoder(conn).Encode(payload); err != nil {
@@ -481,24 +611,53 @@ func (inst *FirecrackerInstance) Branch(ctx context.Context, newID string) (Inst
 }
 
 func (inst *FirecrackerInstance) Stop() error {
-	if inst.pooled && !inst.broken && inst.hyp != nil {
-		select {
-		case inst.hyp.warmPool <- inst:
-			return nil
-		default:
-		}
-	}
-
-	if inst.pooled && inst.broken && inst.hyp != nil {
+	// Security: NEVER recycle a used microVM back into the warm pool.
+	// Always terminate the dirty VM to prevent cross-request filesystem, memory,
+	// process, and Python state leakage, then asynchronously replenish the slot
+	// with a brand-new clean microVM.
+	if inst.pooled && inst.hyp != nil {
 		slot := inst.slot
 		tapDev := inst.opts.TapDevice
 		hyp := inst.hyp
 		_ = inst.terminate()
-		go func() {
-			if replacement, err := hyp.bootWarmSlot(slot, tapDev); err == nil {
-				hyp.warmPool <- replacement
-			}
-		}()
+
+		if !hyp.closed.Load() {
+			hyp.replenishWG.Add(1)
+			go func() {
+				defer hyp.replenishWG.Done()
+				if hyp.closed.Load() {
+					if hyp.netPool != nil && tapDev != nil {
+						hyp.netPool.ReleaseTap(tapDev)
+					}
+					return
+				}
+				replacement, err := hyp.bootWarmSlot(slot, tapDev)
+				if err != nil {
+					hyp.logger.Warnf("Failed to replenish clean warm Firecracker slot %d: %v", slot, err)
+					if hyp.netPool != nil && tapDev != nil {
+						hyp.netPool.ReleaseTap(tapDev)
+					}
+					return
+				}
+				if hyp.closed.Load() {
+					_ = replacement.terminate()
+					if hyp.netPool != nil && tapDev != nil {
+						hyp.netPool.ReleaseTap(tapDev)
+					}
+					return
+				}
+				select {
+				case hyp.warmPool <- replacement:
+				default:
+					_ = replacement.terminate()
+					if hyp.netPool != nil && tapDev != nil {
+						hyp.netPool.ReleaseTap(tapDev)
+					}
+				}
+			}()
+		} else if hyp.netPool != nil && tapDev != nil {
+			hyp.netPool.ReleaseTap(tapDev)
+		}
 		return nil
 	}
 
@@ -506,17 +665,24 @@ func (inst *FirecrackerInstance) Stop() error {
 }
 
 func (h *FirecrackerHypervisor) Close() error {
+	h.closed.Store(true)
 	if h.fallback != nil {
 		_ = h.fallback.Close()
 	}
-	for {
-		select {
-		case inst := <-h.warmPool:
-			_ = inst.terminate()
-		default:
-			return nil
+	drain := func() {
+		for {
+			select {
+			case inst := <-h.warmPool:
+				_ = inst.terminate()
+			default:
+				return
+			}
 		}
 	}
+	drain()
+	h.replenishWG.Wait()
+	drain()
+	return nil
 }
 
 func (inst *FirecrackerInstance) terminate() error {
@@ -529,8 +695,12 @@ func (inst *FirecrackerInstance) terminate() error {
 	_ = inst.machine.Wait(inst.ctx)
 	inst.cancel()
 
-	_ = os.Remove(inst.socketPath)
-	_ = os.Remove(inst.vsockPath)
+	if inst.jailDir != "" {
+		_ = os.RemoveAll(inst.jailDir)
+	} else {
+		_ = os.Remove(inst.socketPath)
+		_ = os.Remove(inst.vsockPath)
+	}
 	if inst.pooled {
 		_ = os.Remove(inst.opts.RootfsPath)
 	}

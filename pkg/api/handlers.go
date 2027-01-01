@@ -30,13 +30,23 @@ type Manager interface {
 type Server struct {
 	mgr    Manager
 	logger *logrus.Logger
+	secCfg SecurityConfig
 }
 
-// NewServer creates a new API Server.
+// NewServer creates a new API Server with default security settings.
 func NewServer(mgr Manager, logger *logrus.Logger) *Server {
+	return NewServerWithSecurity(mgr, logger, DefaultSecurityConfig())
+}
+
+// NewServerWithSecurity creates a new API Server with explicit authentication, size, and rate-limit settings.
+func NewServerWithSecurity(mgr Manager, logger *logrus.Logger, secCfg SecurityConfig) *Server {
+	if secCfg.MaxBodyBytes <= 0 {
+		secCfg.MaxBodyBytes = DefaultMaxBodyBytes
+	}
 	return &Server{
 		mgr:    mgr,
 		logger: logger,
+		secCfg: secCfg,
 	}
 }
 
@@ -48,6 +58,10 @@ func (s *Server) Routes() chi.Router {
 	r.Use(middleware.RealIP)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
+	r.Use(SecurityHeadersMiddleware)
+	r.Use(RateLimitMiddleware(s.secCfg.RateLimitRPS, s.secCfg.RateLimitBurst))
+	r.Use(APIKeyAuthMiddleware(s.secCfg.APIKey))
+	r.Use(MaxBodyBytesMiddleware(s.secCfg.MaxBodyBytes))
 
 	r.Get("/healthz", s.HandleHealthz)
 	r.Post("/v1/execute", s.HandleExecute)
@@ -83,12 +97,16 @@ func (s *Server) HandleHealthz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) HandleExecute(w http.ResponseWriter, r *http.Request) {
 	var req ExecuteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		if isMaxBytesError(err) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 
 	if req.Code == "" {
-		http.Error(w, `{"error":"code payload cannot be empty"}`, http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "code payload cannot be empty")
 		return
 	}
 
@@ -128,12 +146,16 @@ func (s *Server) HandleExecute(w http.ResponseWriter, r *http.Request) {
 func (s *Server) HandleStartJob(w http.ResponseWriter, r *http.Request) {
 	var req ExecuteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
+		if isMaxBytesError(err) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "invalid request payload")
 		return
 	}
 
 	if req.Code == "" {
-		http.Error(w, `{"error":"code payload cannot be empty"}`, http.StatusBadRequest)
+		writeJSONError(w, http.StatusBadRequest, "code payload cannot be empty")
 		return
 	}
 
@@ -198,7 +220,12 @@ func (s *Server) HandleBranchSandbox(w http.ResponseWriter, r *http.Request) {
 
 	var req BranchRequest
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+			if isMaxBytesError(err) {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+				return
+			}
+		}
 		_, _ = io.Copy(io.Discard, r.Body)
 	}
 

@@ -35,14 +35,16 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
     wget -q "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-${ARCH}.tgz"
     tar -xzf "firecracker-${FIRECRACKER_VERSION}-${ARCH}.tgz"
     sudo mv "release-${FIRECRACKER_VERSION}-${ARCH}/firecracker-${FIRECRACKER_VERSION}-${ARCH}" /usr/local/bin/firecracker
-    sudo chmod +x /usr/local/bin/firecracker
+    sudo mv "release-${FIRECRACKER_VERSION}-${ARCH}/jailer-${FIRECRACKER_VERSION}-${ARCH}" /usr/local/bin/jailer
+    sudo chmod +x /usr/local/bin/firecracker /usr/local/bin/jailer
 )
 
 echo "✓ Firecracker installed successfully: $(/usr/local/bin/firecracker --version | head -n 1)"
+echo "✓ Jailer installed successfully: $(/usr/local/bin/jailer --version | head -n 1)"
 
 # 4. Create directories
-echo "==> Creating local asset and overlay directories..."
+echo "==> Creating local asset, overlay, and jailer directories..."
 mkdir -p "${REPO_ROOT}/assets"
-sudo mkdir -p /var/lib/airbox/overlays
+sudo mkdir -p /var/lib/airbox/overlays /srv/jailer
 
 echo "==> Host setup complete. You can now run './scripts/download-assets.sh' to fetch kernel & rootfs."

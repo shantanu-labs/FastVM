@@ -17,6 +17,11 @@ type MockNetworkPool struct {
 
 // NewNetlinkPool creates a mock network pool on non-Linux environments.
 func NewNetlinkPool(size int, logger *logrus.Logger) (NetworkPool, error) {
+	return NewNetlinkPoolWithOwner(size, 0, 0, logger)
+}
+
+// NewNetlinkPoolWithOwner creates a mock network pool on non-Linux environments.
+func NewNetlinkPoolWithOwner(size int, ownerUID, ownerGID int, logger *logrus.Logger) (NetworkPool, error) {
 	pool := &MockNetworkPool{
 		BasePool: NewBasePool(),
 		log:      logger,
