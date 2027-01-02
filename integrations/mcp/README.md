@@ -55,14 +55,48 @@ Once connected, Antigravity can directly invoke `fastvm_execute`, `fastvm_branch
 
 ---
 
-## 3. ChatGPT Custom GPTs & OpenAI Python SDK
+## 3. OpenAI Codex CLI (MCP)
 
-### Option A: ChatGPT Custom GPT Actions
+### 1-line setup
+```bash
+codex mcp add fastvm \
+  --env SANDBOX_API_URL=http://localhost:8080 \
+  --env AIRBOX_API_KEY=your-secret-key \
+  -- python3 /absolute/path/to/FastVM/integrations/mcp/fastvm_mcp_server.py
+```
+
+Or add directly to `~/.codex/config.toml`:
+```toml
+[mcp_servers.fastvm]
+command = "python3"
+args = ["/absolute/path/to/FastVM/integrations/mcp/fastvm_mcp_server.py"]
+
+[mcp_servers.fastvm.env]
+SANDBOX_API_URL = "http://localhost:8080"
+AIRBOX_API_KEY = "your-secret-key"
+```
+
+---
+
+## 4. ChatGPT (Native MCP Connector, Custom GPTs & OpenAI Python SDK)
+
+### Option A: ChatGPT Native MCP Connector (Streamable HTTP)
+ChatGPT's MCP connector connects over HTTPS (Streamable HTTP):
+```bash
+export SANDBOX_API_URL="http://localhost:8080"
+export AIRBOX_API_KEY="your-secret-key"
+python3 integrations/mcp/fastvm_mcp_server.py --http --host 0.0.0.0 --port 8081
+```
+Expose `http://localhost:8081/mcp` over HTTPS (e.g., `cloudflared tunnel --url http://localhost:8081` or Caddy/Nginx), then in **ChatGPT → Settings → Apps & Connectors → Developer Mode → Create**:
+* **MCP Server URL:** `https://<your-https-host>/mcp`
+* **Authentication:** Bearer Token (`your-secret-key`)
+
+### Option B: ChatGPT Custom GPT Actions
 1. Expose your `airboxd` endpoint over HTTPS with `--api-key`.
 2. In **ChatGPT → Create a GPT → Configure → Actions → Import**, paste [`integrations/openai/openapi.yaml`](../openai/openapi.yaml).
 3. Under **Authentication**, choose **API Key → Bearer** and enter your `AIRBOX_API_KEY`.
 
-### Option B: OpenAI Python SDK (Function Calling)
+### Option C: OpenAI Python SDK (Function Calling)
 ```python
 from openai import OpenAI
 from integrations.openai.fastvm_tools import FastVMOpenAITools
