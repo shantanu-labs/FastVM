@@ -15,6 +15,9 @@ Environment variables:
 
 from __future__ import annotations
 
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 import os
 import sys
@@ -296,8 +299,7 @@ def handle_rpc(client: FastVMClient, msg: dict[str, Any]) -> dict[str, Any] | No
     }
 
 
-def main() -> None:
-    client = FastVMClient()
+def serve_stdio(client: FastVMClient) -> None:
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -318,6 +320,85 @@ def main() -> None:
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
+
+
+def serve_http(client: FastVMClient, host: str, port: int, mcp_auth_token: str | None) -> None:
+    """Run MCP over Streamable HTTP (POST /mcp) for ChatGPT MCP Connectors and OpenAI Responses API."""
+
+    class MCPHTTPHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, status: int, body: Any) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_auth(self) -> bool:
+            if not mcp_auth_token:
+                return True
+            auth = self.headers.get("Authorization", "")
+            token = ""
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+            elif self.headers.get("X-API-Key"):
+                token = self.headers.get("X-API-Key", "").strip()
+            return bool(token) and hmac.compare_digest(token, mcp_auth_token)
+
+        def do_GET(self) -> None:
+            if self.path == "/healthz":
+                self._send_json(200, {"status": "ok", "server": SERVER_INFO})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            if self.path not in ("/mcp", "/"):
+                self._send_json(404, {"error": "not found"})
+                return
+            if not self._check_auth():
+                self._send_json(401, {"error": "unauthorized"})
+                return
+
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(min(length, 2 * 1024 * 1024))
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                self._send_json(
+                    400,
+                    {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+                )
+                return
+
+            resp = handle_rpc(client, msg)
+            if resp is None:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json(200, resp)
+
+    httpd = ThreadingHTTPServer((host, port), MCPHTTPHandler)
+    sys.stderr.write(f"FastVM MCP Streamable HTTP server listening on http://{host}:{port}/mcp\n")
+    sys.stderr.flush()
+    httpd.serve_forever()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="FastVM (Airbox) MCP Server (stdio or Streamable HTTP)")
+    parser.add_argument("--http", action="store_true", help="Run as Streamable HTTP MCP server (for ChatGPT / remote MCP)")
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8081, help="HTTP bind port (default: 8081)")
+    args = parser.parse_args()
+
+    client = FastVMClient()
+    if args.http:
+        serve_http(client, args.host, args.port, client.api_key)
+    else:
+        serve_stdio(client)
 
 
 if __name__ == "__main__":

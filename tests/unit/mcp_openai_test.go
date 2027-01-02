@@ -80,7 +80,62 @@ assert json.loads(responses[5]["result"]["content"][0]["text"])["stdout"].strip(
 listed_ids = [s["id"] for s in json.loads(responses[6]["result"]["content"][0]["text"])]
 assert "mcp-parent" in listed_ids and "mcp-child" in listed_ids
 
-# 2. Test OpenAI / ChatGPT function-calling helper
+# 2. Test MCP server over Streamable HTTP (ChatGPT MCP Connector / OpenAI Responses API)
+import socket, time, urllib.request, urllib.error
+sock = socket.socket()
+sock.bind(("127.0.0.1", 0))
+http_port = sock.getsockname()[1]
+sock.close()
+
+http_proc = subprocess.Popen(
+    [sys.executable, mcp_script, "--http", "--host", "127.0.0.1", "--port", str(http_port)],
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+try:
+    for _ in range(40):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/healthz", timeout=1) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.05)
+
+    # Unauthenticated POST /mcp must return 401
+    bad_req = urllib.request.Request(
+        f"http://127.0.0.1:{http_port}/mcp",
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        urllib.request.urlopen(bad_req, timeout=2)
+        raise AssertionError("expected 401 on unauthenticated HTTP MCP")
+    except urllib.error.HTTPError as e:
+        assert e.code == 401, f"expected 401, got {e.code}"
+
+    # Authenticated POST /mcp tools/call must succeed
+    good_req = urllib.request.Request(
+        f"http://127.0.0.1:{http_port}/mcp",
+        data=json.dumps({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "fastvm_execute", "arguments": {"language": "python", "code": "print('chatgpt-mcp-ok')"}},
+        }).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(good_req, timeout=5) as r:
+        body = json.loads(r.read().decode())
+        assert body["result"]["isError"] is False
+        assert json.loads(body["result"]["content"][0]["text"])["stdout"].strip() == "chatgpt-mcp-ok"
+finally:
+    http_proc.terminate()
+    http_proc.wait(timeout=5)
+
+# 3. Test OpenAI / ChatGPT function-calling helper
 from integrations.openai.fastvm_tools import FastVMOpenAITools, FASTVM_OPENAI_TOOLS
 assert len(FASTVM_OPENAI_TOOLS) == 8
 assert FASTVM_OPENAI_TOOLS[0]["type"] == "function"
