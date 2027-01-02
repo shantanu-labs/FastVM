@@ -10,12 +10,26 @@ build: $(AIRBOXD_BIN) $(AGENT_INIT_BIN)
 
 $(AIRBOXD_BIN):
 	@mkdir -p $(BIN_DIR)
-	CGO_ENABLED=0 go build -o $(AIRBOXD_BIN) ./cmd/airboxd
+	@if [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = "arm64" ]; then \
+		echo "==> Building Apple Silicon Virtualization.framework airboxd (CGO_ENABLED=1)..."; \
+		CGO_ENABLED=1 go build -o $(AIRBOXD_BIN) ./cmd/airboxd && \
+		codesign --entitlements deploy/macos/entitlements.plist --force -s - $(AIRBOXD_BIN); \
+	else \
+		CGO_ENABLED=0 go build -o $(AIRBOXD_BIN) ./cmd/airboxd; \
+	fi
 
 $(AGENT_INIT_BIN):
 	@mkdir -p $(BIN_DIR)
 	CGO_ENABLED=0 go build -o $(AGENT_INIT_BIN) ./cmd/agent-init
-	@if [ "$$(uname -s)" = "Linux" ] && [ -f assets/rootfs.ext4 ]; then \
+	@if [ "$$(uname -s)" = "Darwin" ] && [ "$$(uname -m)" = "arm64" ]; then \
+		echo "==> Cross-compiling linux/arm64 agent-init & building assets/initrd.img..."; \
+		mkdir -p assets; \
+		CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o $(BIN_DIR)/agent-init-linux-arm64 ./cmd/agent-init; \
+		TMP_INITRD=$$(mktemp -d); \
+		cp $(BIN_DIR)/agent-init-linux-arm64 "$$TMP_INITRD/init" && chmod 0755 "$$TMP_INITRD/init"; \
+		(cd "$$TMP_INITRD" && printf "init\n" | cpio -o -H newc --quiet | gzip -9) > assets/initrd.img; \
+		rm -rf "$$TMP_INITRD"; \
+	elif [ "$$(uname -s)" = "Linux" ] && [ -f assets/rootfs.ext4 ]; then \
 		echo "==> Injecting $(AGENT_INIT_BIN) into assets/rootfs.ext4 (/sbin/agent-init)..."; \
 		truncate -s 350M assets/rootfs.ext4 && e2fsck -fy assets/rootfs.ext4 >/dev/null 2>&1 || true; \
 		resize2fs assets/rootfs.ext4 >/dev/null 2>&1 || true; \

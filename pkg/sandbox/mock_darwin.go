@@ -1,5 +1,5 @@
-//go:build !linux
-// +build !linux
+//go:build !linux && !(darwin && arm64 && cgo)
+// +build !linux,!darwin !linux,!arm64 !linux,!cgo
 
 package sandbox
 

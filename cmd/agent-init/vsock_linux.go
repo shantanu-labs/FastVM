@@ -44,6 +44,14 @@ func mountInitFilesystems(log *logrus.Logger) {
 	if os.Getpid() != 1 {
 		return
 	}
+
+	// If booted as /init inside a minimal initrd (e.g. Apple Silicon Virtualization.framework
+	// on macOS where ext4 isn't loop-mounted on the host), mount /dev/vda, install ourselves
+	// at /sbin/agent-init, chroot into the real Ubuntu rootfs, and re-exec as PID 1.
+	if _, err := os.Stat("/etc/os-release"); os.IsNotExist(err) {
+		bootstrapRootfsFromInitrd(log)
+	}
+
 	_ = os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	_ = os.MkdirAll("/proc", 0755)
 	_ = os.MkdirAll("/sys", 0755)
@@ -59,6 +67,40 @@ func mountInitFilesystems(log *logrus.Logger) {
 	// Protect PID 1 (agent-init) from guest kernel OOM-killer and cap max threads to contain fork bombs
 	_ = os.WriteFile("/proc/1/oom_score_adj", []byte("-1000\n"), 0644)
 	_ = os.WriteFile("/proc/sys/kernel/threads-max", []byte("128\n"), 0644)
+}
+
+func bootstrapRootfsFromInitrd(log *logrus.Logger) {
+	_ = os.MkdirAll("/dev", 0755)
+	_ = os.MkdirAll("/mnt", 0755)
+	_ = syscall.Mount("devtmpfs", "/dev", "devtmpfs", 0, "")
+
+	// Wait briefly for virtio-blk (/dev/vda) to settle
+	for i := 0; i < 40; i++ {
+		if _, err := os.Stat("/dev/vda"); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	if err := syscall.Mount("/dev/vda", "/mnt", "ext4", 0, ""); err != nil {
+		log.Warnf("initrd mount /dev/vda failed: %v", err)
+		return
+	}
+
+	// Copy /init (this binary) into the real rootfs at /sbin/agent-init
+	if selfBytes, err := os.ReadFile("/init"); err == nil {
+		_ = os.MkdirAll("/mnt/sbin", 0755)
+		_ = os.WriteFile("/mnt/sbin/agent-init", selfBytes, 0755)
+	}
+
+	if err := syscall.Chroot("/mnt"); err != nil {
+		log.Warnf("initrd chroot /mnt failed: %v", err)
+		return
+	}
+	_ = os.Chdir("/")
+	_ = syscall.Exec("/sbin/agent-init", []string{"/sbin/agent-init"}, []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+	})
 }
 
 // prepareWorkspaceDir ensures /workspace exists and is owned by the unprivileged sandbox UID/GID

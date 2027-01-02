@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 )
 
@@ -57,10 +58,21 @@ func CloneOverlay(srcRootfsPath, dstRootfsPath string) error {
 	return MaterializeOverlay(srcRootfsPath, dstRootfsPath)
 }
 
-// MaterializeOverlay copies the base rootfs using sparse/reflink copy when a cold VM boots.
+// MaterializeOverlay copies the base rootfs using instant APFS CoW clonefile (macOS)
+// or sparse/reflink copy (Linux) when a VM boots.
 func MaterializeOverlay(baseRootfsPath, overlayPath string) error {
 	if err := os.MkdirAll(filepath.Dir(overlayPath), 0755); err != nil {
 		return err
+	}
+	if runtime.GOOS == "darwin" {
+		// APFS clonefile (-c): <1ms copy-on-write clone consuming 0 extra bytes until written.
+		if err := exec.Command("cp", "-c", baseRootfsPath, overlayPath).Run(); err == nil {
+			return nil
+		}
+		if out, err := exec.Command("cp", baseRootfsPath, overlayPath).CombinedOutput(); err != nil {
+			return fmt.Errorf("failed to clone rootfs %s -> %s: %v (%s)", baseRootfsPath, overlayPath, err, string(out))
+		}
+		return nil
 	}
 	cmd := exec.Command("cp", "--sparse=always", "--reflink=auto", baseRootfsPath, overlayPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
